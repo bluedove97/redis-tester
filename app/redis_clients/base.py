@@ -13,6 +13,8 @@ from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
 from redis import exceptions as rex
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
 
 from app.models.connection import _CommonOptions
 
@@ -20,6 +22,10 @@ logger = logging.getLogger(__name__)
 
 # 개별 명령 결과: 성공 값 또는 예외 객체
 Result = Any
+
+# 입력 엔진은 응답을 기다리지 않고 여러 파이프라인을 동시에 보내므로 연결 풀 상한을 넉넉히 둔다
+# (redis-py 기본 100). 연결은 필요할 때만 열린다.
+MAX_POOL_CONNECTIONS = 25_000
 
 
 def common_connection_kwargs(cfg: _CommonOptions) -> dict[str, Any]:
@@ -30,6 +36,10 @@ def common_connection_kwargs(cfg: _CommonOptions) -> dict[str, Any]:
         "socket_connect_timeout": cfg.connect_timeout,
         "decode_responses": True,
         "client_name": "redis-tester",
+        # redis-py 내부 재시도(기본 10회)를 끈다: 각 명령은 한 번만 보내고 결과를 그대로 집계한다.
+        # 재시도 여부는 애플리케이션 설정(max_retries)으로만 결정한다.
+        "retry": Retry(NoBackoff(), 0),
+        "max_connections": MAX_POOL_CONNECTIONS,
     }
     kwargs.update(tls_kwargs(cfg))
     return kwargs
@@ -86,10 +96,18 @@ class RedisTarget(abc.ABC):
     async def ping(self) -> None:
         await self.client.ping()
 
-    async def _execute(self, build: Any, size: int) -> list[Result]:
-        """비트랜잭션 파이프라인 실행. 파이프라인 전체가 실패하면 모든 항목에 같은 예외를 채운다."""
+    async def _execute(self, commands: Sequence[tuple[Any, ...]]) -> list[Result]:
+        """명령 목록(각 항목은 단일 키 명령 인자 튜플)을 실행하고 명령별 결과/예외를 순서대로 반환한다."""
+        return await self._pipeline(commands)
+
+    async def _pipeline(self, commands: Sequence[tuple[Any, ...]]) -> list[Result]:
+        """비트랜잭션 파이프라인 1회 실행. 파이프라인 전체가 실패하면 모든 항목에 같은 예외를 채운다."""
+        size = len(commands)
+        if size == 0:
+            return []
         pipe = self.client.pipeline(transaction=False) if self.mode != "cluster" else self.client.pipeline()
-        build(pipe)
+        for args in commands:
+            pipe.execute_command(*args)
         try:
             results = await pipe.execute(raise_on_error=False)
         except Exception as exc:  # noqa: BLE001 - 호출자가 항목별로 집계
@@ -110,38 +128,24 @@ class RedisTarget(abc.ABC):
 
     async def set_many(self, items: Sequence[tuple[str, str]], ttl_seconds: int | None) -> list[Result]:
         """SET은 같은 key/value로 반복해도 결과가 같으므로 재시도에 대해 멱등적이다."""
-
-        def build(pipe: Any) -> None:
-            for key, value in items:
-                pipe.set(key, value, ex=ttl_seconds)
-
-        return await self._execute(build, len(items))
+        extra: tuple[Any, ...] = ("EX", ttl_seconds) if ttl_seconds else ()
+        return await self._execute([("SET", key, value, *extra) for key, value in items])
 
     async def get_many(self, keys: Sequence[str]) -> list[Result]:
-        def build(pipe: Any) -> None:
-            for key in keys:
-                pipe.get(key)
-
-        return await self._execute(build, len(keys))
+        return await self._execute([("GET", key) for key in keys])
 
     async def delete_many(self, keys: Sequence[str]) -> list[Result]:
         """UNLINK 우선, 미지원(unknown command)이면 DEL로 전환한다.
 
         Cluster에서 여러 키 명령은 CROSSSLOT 오류가 나므로 키마다 개별 명령으로 보낸다.
-        (async ClusterPipeline의 ``unlink()``/``delete()``는 다중 키 분할용 코루틴이라
-        파이프라인에 쌓이지 않으므로 ``execute_command``로 단일 키 명령을 직접 넣는다.)
         """
-
-        def build(command: str) -> Any:
-            return lambda p: [p.execute_command(command, k) for k in keys]
-
         if not self._use_del:
-            results = await self._execute(build("UNLINK"), len(keys))
+            results = await self._execute([("UNLINK", k) for k in keys])
             if not any(_is_unknown_command(r) for r in results):
                 return results
             logger.info("UNLINK not supported, falling back to DEL", extra={"mode": self.mode})
             self._use_del = True
-        return await self._execute(build("DEL"), len(keys))
+        return await self._execute([("DEL", k) for k in keys])
 
     @property
     def delete_command(self) -> str:

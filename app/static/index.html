@@ -95,7 +95,8 @@
           <label>Value 추가 크기(byte) <input name="value_padding_bytes" type="number" min="0" max="65536" value="0"></label>
           <label>TTL(초, 비우면 없음) <input name="ttl_seconds" type="number" min="1"></label>
           <label>파이프라인 최대 건수 <input name="batch_max" type="number" min="1" max="5000" value="200"></label>
-          <label>재시도 횟수 <input name="max_retries" type="number" min="0" max="10" value="3"></label>
+          <label>재시도 횟수 (0=한 번만 전송) <input name="max_retries" type="number" min="0" max="10" value="0"></label>
+          <label>최대 동시 응답 대기 파이프라인 <input name="max_in_flight" type="number" min="1" max="20000" value="1000"></label>
           <label>재시도 backoff(ms) <input name="retry_backoff_ms" type="number" min="10" max="5000" value="200"></label>
           <label class="check"><input type="checkbox" name="catch_up"> 지연 후 밀린 건수 몰아서 전송</label>
         </div>
@@ -127,19 +128,23 @@
       <div class="progress"><div id="r-bar"></div><span id="r-pct"></span></div>
       <div class="stats">
         <div><b id="r-target-tps"></b><span>목표 TPS</span></div>
-        <div><b id="r-cur-tps"></b><span>실제 TPS (최근 3초)</span></div>
-        <div><b id="r-avg-tps"></b><span>평균 TPS</span></div>
+        <div><b id="r-cur-tps"></b><span>전송 TPS (최근 3초)</span></div>
+        <div><b id="r-ok-tps" class="ok"></b><span>성공 응답 TPS (최근 3초)</span></div>
+        <div><b id="r-avg-tps"></b><span>평균 전송 TPS</span></div>
         <div><b id="r-total"></b><span>목표 건수</span></div>
         <div><b id="r-succ" class="ok"></b><span>성공</span></div>
-        <div><b id="r-fail" class="bad"></b><span>실패</span></div>
+        <div><b id="r-fail" class="bad"></b><span>실패 (응답 오류/timeout)</span></div>
+        <div><b id="r-inflight"></b><span>응답 대기 중</span></div>
+        <div><b id="r-dropped" class="bad"></b><span>미전송 (동시 전송 한도 초과)</span></div>
         <div><b id="r-remaining"></b><span>남은 건수</span></div>
         <div><b id="r-elapsed"></b><span>경과 시간</span></div>
         <div><b id="r-eta"></b><span>예상 잔여 시간</span></div>
-        <div><b id="r-last-seq"></b><span>마지막 시도 sequence</span></div>
+        <div><b id="r-last-seq"></b><span>마지막 전송 sequence</span></div>
         <div><b id="r-last-ok"></b><span>마지막 성공 sequence</span></div>
         <div><b id="r-retry"></b><span>재시도 / 오류 응답</span></div>
       </div>
-      <p id="r-below" class="warn" hidden>실제 TPS가 목표보다 낮습니다. Redis 응답 지연·네트워크 상태 또는 파이프라인 크기를 확인하세요.</p>
+      <p class="hint">응답을 기다리지 않고 목표 TPS대로 계속 전송합니다. Redis가 내려가 있는 동안 보낸 sequence는 실패로 집계되며, 최종 유실률은 4번 검증에서 확인합니다.</p>
+      <p id="r-below" class="warn" hidden>전송 TPS가 목표보다 낮습니다. 서버 CPU 부하나 파이프라인 크기를 확인하세요.</p>
       <p id="r-error" class="error" hidden></p>
       <div id="r-failed-ranges" class="small muted"></div>
     </div>

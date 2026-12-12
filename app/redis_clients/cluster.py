@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
 from redis.asyncio.cluster import ClusterNode, RedisCluster
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
 
 from app.models.connection import ClusterConfig
-from app.redis_clients.base import RedisTarget, common_connection_kwargs
+from app.redis_clients.base import RedisTarget, Result, common_connection_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +23,12 @@ class ClusterTarget(RedisTarget):
     - slot 위치는 클라이언트가 자동 탐색하고 MOVED/ASK, 노드 장애 시 topology를 다시 읽는다.
     - ``require_full_coverage=False``: 한 shard가 Failover 중이어도 나머지 shard에는 계속 쓴다.
     - SCAN은 노드 단위 명령이므로 ``get_primaries()``로 모든 primary를 순회한다.
+    - 내부 재시도는 1회만 허용한다. redis-py는 재시도 기회가 남아 있을 때만 topology 갱신을
+      예약하므로, 0회로 두면 Failover 후에도 죽은 노드로 계속 보낸다. 이 재시도는 갱신된
+      topology로 '실패한 명령만' 다시 라우팅하며, 입력 엔진의 백그라운드 task 안에서 일어나므로
+      다음 sequence 전송을 막지 않는다.
+    - 파이프라인을 노드별로 나눠 동시에 보낸다. 한 노드가 죽어도 다른 노드에 간 명령의
+      성공/실패가 오염되지 않는다(노드를 섞은 파이프라인은 한 노드 오류로 전체가 예외가 됨).
     """
 
     mode = "cluster"
@@ -30,6 +38,7 @@ class ClusterTarget(RedisTarget):
         self._cfg = cfg
         kwargs = common_connection_kwargs(cfg)
         kwargs.pop("client_name", None)
+        kwargs["retry"] = Retry(NoBackoff(), 1)
         self._client = RedisCluster(
             startup_nodes=[ClusterNode(n.host, n.port) for n in cfg.nodes],
             require_full_coverage=False,
@@ -60,6 +69,25 @@ class ClusterTarget(RedisTarget):
             "primaries": [f"{n.host}:{n.port}" for n in primaries],
             "replicas": [f"{n.host}:{n.port}" for n in replicas],
         }
+
+    async def _execute(self, commands: Sequence[tuple[Any, ...]]) -> list[Result]:
+        groups: dict[str, list[int]] = {}
+        for i, args in enumerate(commands):
+            try:
+                node = self._client.get_node_from_key(args[1])
+                name = node.name if node is not None else "?"
+            except Exception:  # noqa: BLE001 - slot 담당 노드를 모르면 별도 그룹으로 보내 redis-py가 라우팅
+                name = "?"
+            groups.setdefault(name, []).append(i)
+        if len(groups) <= 1:
+            return await self._pipeline(commands)
+        names = list(groups)
+        parts = await asyncio.gather(*(self._pipeline([commands[i] for i in groups[n]]) for n in names))
+        out: list[Result] = [None] * len(commands)
+        for name, results in zip(names, parts, strict=True):
+            for i, res in zip(groups[name], results, strict=True):
+                out[i] = res
+        return out
 
     async def scan_keys(self, pattern: str, count: int) -> AsyncIterator[list[str]]:  # type: ignore[override]
         seen_nodes: set[str] = set()

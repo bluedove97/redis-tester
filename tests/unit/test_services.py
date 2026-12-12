@@ -46,6 +46,39 @@ async def test_tps_pacing_uses_cumulative_schedule() -> None:
     assert 0.45 <= elapsed <= 0.8, elapsed
 
 
+async def test_sending_continues_while_redis_is_down() -> None:
+    """Redis 장애 중에도 응답을 기다리지 않고 목표 TPS대로 다음 sequence를 계속 보낸다."""
+    store = FakeStore()
+    run = make_run(store, tps=1000, total_count=2000)
+    now = time.monotonic()
+    store.down_from, store.down_until, store.down_latency = now + 0.5, now + 1.2, 1.0  # 응답에 1초 걸리는 장애
+    t0 = time.monotonic()
+    await run.execute()
+    elapsed = time.monotonic() - t0
+    # 장애가 없을 때와 같은 2초 + 마지막 응답 대기 정도만 걸려야 한다(장애 구간만큼 밀리면 안 됨).
+    assert elapsed < 2.4, elapsed
+    assert run.status == RunStatus.COMPLETED
+    assert run.attempted == 2000 and run.succeeded + run.failed == 2000
+    assert 500 <= run.failed <= 900, run.failed
+    # 실패는 장애 구간의 연속된 sequence여야 한다.
+    ranges = run.failed_seqs.ranges()
+    assert len(ranges) == 1 and ranges[0][1] - ranges[0][0] + 1 == run.failed
+    assert run.dropped == 0 and run.in_flight == 0
+    assert len(store.data) == run.succeeded
+
+
+async def test_in_flight_limit_drops_instead_of_blocking() -> None:
+    store = FakeStore()
+    run = make_run(store, tps=1000, total_count=500, max_in_flight=3)
+    now = time.monotonic()
+    store.down_from, store.down_until, store.down_latency = now, now + 10, 0.3
+    t0 = time.monotonic()
+    await run.execute()
+    assert time.monotonic() - t0 < 1.2
+    assert run.failed == 500 and run.dropped > 0 and run.succeeded == 0
+    assert len(run.failed_seqs) == 500
+
+
 async def test_retry_then_success_is_idempotent() -> None:
     store = FakeStore()
     run = make_run(store, max_retries=2)

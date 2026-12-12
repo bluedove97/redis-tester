@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import fnmatch
+import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any
 
@@ -21,6 +23,14 @@ class FakeStore:
         self.unlink_supported = True
         self.set_calls = 0
         self.connect_error: Exception | None = None
+        # 장애 흉내: down_until(monotonic) 전까지 모든 쓰기가 down_latency 후 실패한다.
+        self.down_from: float | None = None
+        self.down_until: float | None = None
+        self.down_latency = 0.0
+
+    def is_down(self) -> bool:
+        now = time.monotonic()
+        return self.down_from is not None and self.down_until is not None and self.down_from <= now < self.down_until
 
 
 class FakeTarget(RedisTarget):
@@ -49,6 +59,9 @@ class FakeTarget(RedisTarget):
 
     async def set_many(self, items: Sequence[tuple[str, str]], ttl_seconds: int | None) -> list[Any]:
         self.store.set_calls += 1
+        if self.store.is_down():
+            await asyncio.sleep(self.store.down_latency)
+            return [rex.TimeoutError("fake timeout")] * len(items)
         out: list[Any] = []
         for key, value in items:
             remaining = self.store.fail_writes.get(key, 0)

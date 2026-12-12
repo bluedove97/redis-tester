@@ -1,11 +1,18 @@
 """TPS 기반 순차 데이터 입력 엔진.
 
-- 단일 생산자(worker) 하나가 sequence를 1부터 순서대로 생성해 기록한다.
+- 단일 생산자(스케줄러) 하나가 sequence를 1부터 순서대로 생성해 전송한다.
 - 속도는 monotonic clock 기준 누적 목표 시각으로 제어한다: k번째 항목의 목표 시각은
-  ``start + (k - 1) / tps``. 매 반복마다 "지금까지 보냈어야 할 건수"를 계산해 그만큼을
-  하나의 비트랜잭션 파이프라인(최대 batch_max)으로 보낸다.
-- 같은 sequence의 재시도는 같은 key/value로 SET 하므로 멱등적이다.
-- 중단은 cooperative cancellation: stop 이벤트를 확인한 뒤 새 쓰기를 시작하지 않고,
+  ``start + (k - 1) / tps``. 매 tick마다 목표 시각이 지난 항목을 비트랜잭션 파이프라인
+  (최대 batch_max)으로 묶어 보낸다.
+- **응답을 기다리지 않는다.** 각 파이프라인은 백그라운드 task로 전송되고 스케줄러는 곧바로
+  다음 sequence로 넘어간다. Redis가 내려가 있어도 sequence는 목표 TPS대로 계속 전송되며,
+  각 sequence의 성공/실패는 응답(또는 timeout)이 도착할 때 따로 집계된다. 따라서 장애 구간의
+  sequence는 '실패'로 남고, 최종 검증에서 유실률로 확인할 수 있다.
+- 재시도는 기본 0회(한 번만 전송). 설정하더라도 백그라운드 task 안에서만 일어나므로 전송
+  스케줄을 막지 않는다. 같은 sequence의 재시도는 같은 key/value로 SET 하므로 멱등적이다.
+- 동시에 응답을 기다리는 파이프라인 수는 max_in_flight로 제한한다(연결 폭주 방지).
+  한도에 도달하면 해당 sequence는 전송하지 않고 즉시 실패(dropped)로 집계해 스케줄을 유지한다.
+- 중단은 cooperative cancellation: stop 이벤트를 확인한 뒤 새 전송을 시작하지 않고,
   이미 보낸 파이프라인의 응답을 끝까지 받아 집계한 뒤 ``stopped``로 전환한다.
 """
 
@@ -32,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 _RATE_WINDOW_S = 3.0
 _MAX_BACKOFF_S = 5.0
+_TICK_S = 0.005  # 스케줄러 최소 깨어남 간격(작은 batch로 묶기)
 
 
 def _now() -> datetime:
@@ -65,10 +73,10 @@ class IngestionRun:
         self._t_start: float | None = None
         self._t_end: float | None = None
 
-        self.attempted = 0  # Redis로 전송한 sequence 수(재시도 제외)
+        self.attempted = 0  # 스케줄러가 처리한 sequence 수(전송 + dropped, 재시도 제외)
         self.succeeded = 0
-        self.failed = 0
-        self.in_flight = 0
+        self.failed = 0  # 실패 응답/timeout + dropped
+        self.dropped = 0  # 동시 전송 한도 초과로 보내지 못한 수(failed에 포함)
         self.retry_count = 0
         self.error_count = 0
         self.last_attempted_seq = 0
@@ -79,6 +87,7 @@ class IngestionRun:
 
         self._stop = asyncio.Event()
         self._samples: deque[tuple[float, int, int]] = deque()
+        self._inflight: set[asyncio.Task[None]] = set()
 
     # ------------------------------------------------------------------ 제어
     @property
@@ -130,6 +139,8 @@ class IngestionRun:
             if self._stop.is_set() and self.attempted < self.settings.total_count:
                 final = RunStatus.STOPPED
         except asyncio.CancelledError:
+            for t in list(self._inflight):
+                t.cancel()
             final = RunStatus.STOPPED
             self._finish(final)
             raise
@@ -162,25 +173,53 @@ class IngestionRun:
         total = s.total_count
         start = time.monotonic()
         next_seq = 1
-        # 1초 이상 밀리면 catch_up=False일 때 기준 시각을 재설정(몰아치기 방지)
+        # 이벤트 루프가 1초 이상 멈췄던 경우(catch_up=False) 기준 시각을 재설정해 몰아치기를 막는다.
         lag_limit = max(s.batch_max, s.tps)
+        try:
+            while next_seq <= total and not self._stop.is_set():
+                now = time.monotonic()
+                self._sample(now)
+                due = min(total, int((now - start) * tps) + 1)  # 목표 시각이 지난 항목 수
+                backlog = due - next_seq + 1
+                if backlog <= 0:
+                    # 다음 항목 목표 시각까지 대기. 단 최소 tick 단위로 깨어나 작은 batch로 묶는다.
+                    wake_at = max(start + (next_seq - 1) / tps, now + _TICK_S)
+                    await sleep_or_stop(self._stop, wake_at - now)
+                    continue
+                if not s.catch_up and backlog > lag_limit:
+                    start = now - (next_seq - 1) / tps
+                    backlog = 1
+                while backlog > 0:
+                    n = min(backlog, s.batch_max)
+                    self._dispatch(target, next_seq, n)
+                    next_seq += n
+                    backlog -= n
+                await asyncio.sleep(0)  # 응답 처리 task에 실행 기회를 준다
+        finally:
+            # 중단/완료 시: 새 전송은 하지 않고, 이미 보낸 명령의 응답을 끝까지 받아 집계한다.
+            if self._inflight:
+                await asyncio.gather(*list(self._inflight), return_exceptions=True)
+            self._sample(time.monotonic())
 
-        while next_seq <= total and not self._stop.is_set():
-            now = time.monotonic()
-            due = min(total, int((now - start) * tps) + 1)  # 목표 시각이 지난 항목 수
-            backlog = due - next_seq + 1
-            if backlog <= 0:
-                wake_at = start + (next_seq - 1) / tps
-                await sleep_or_stop(self._stop, wake_at - now)
-                continue
-            if not s.catch_up and backlog > lag_limit:
-                start = now - (next_seq - 1) / tps
-                backlog = 1
-            n = min(backlog, s.batch_max, total - next_seq + 1)
-            await self._write_batch(target, next_seq, n)
-            next_seq += n
+    def _dispatch(self, target: RedisTarget, first: int, n: int) -> None:
+        """응답을 기다리지 않고 파이프라인 전송 task를 띄운다."""
+        self.attempted += n
+        self.last_attempted_seq = first + n - 1
+        if len(self._inflight) >= self.settings.max_in_flight:
+            self.dropped += n
+            self.failed += n
+            self.failed_seqs.add_range(first, first + n - 1)
+            self.last_error = (
+                f"응답 대기 중인 파이프라인이 한도({self.settings.max_in_flight})에 도달해 전송하지 못했습니다. "
+                "timeout을 줄이거나 동시 전송 한도를 늘리세요."
+            )
+            self.last_error_at = _now()
+            return
+        task = asyncio.create_task(self._send_batch(target, first, n))
+        self._inflight.add(task)
+        task.add_done_callback(self._inflight.discard)
 
-    async def _write_batch(self, target: RedisTarget, first: int, n: int) -> None:
+    async def _send_batch(self, target: RedisTarget, first: int, n: int) -> None:
         s = self.settings
         created_at = _now().isoformat(timespec="milliseconds")
         padding = "x" * s.value_padding_bytes
@@ -188,73 +227,69 @@ class IngestionRun:
             (seq, (self.key_for(seq), build_value(seq, self.run_id, created_at, padding)))
             for seq in range(first, first + n)
         ]
-        self.attempted += n
-        self.in_flight = n
-        self.last_attempted_seq = first + n - 1
-
         attempt = 0
-        while pending:
-            results = await target.set_many([item for _, item in pending], s.ttl_seconds)
-            still: list[tuple[int, tuple[str, str]]] = []
-            last_exc: BaseException | None = None
-            for (seq, item), res in zip(pending, results, strict=True):
-                if isinstance(res, BaseException):
-                    still.append((seq, item))
-                    last_exc = res
-                else:
-                    self.succeeded += 1
-                    self.in_flight -= 1
-                    if seq > self.last_success_seq:
-                        self.last_success_seq = seq
-            if not still:
-                break
-            self.error_count += len(still)
-            if last_exc is not None:
-                self._record_error(last_exc)
-            if attempt >= s.max_retries or self._stop.is_set():
-                for seq, _ in still:
-                    self.failed_seqs.add(seq)
-                self.failed += len(still)
-                self.in_flight -= len(still)
-                break
-            attempt += 1
-            self.retry_count += len(still)
-            backoff = min(_MAX_BACKOFF_S, s.retry_backoff_ms / 1000 * (2 ** (attempt - 1)))
-            # 대기 중 중단 요청이 오면 다음 루프에서 재시도 없이 실패로 집계된다.
-            await sleep_or_stop(self._stop, backoff)
-            pending = still
-        self.in_flight = 0
-        self._sample()
+        try:
+            while pending:
+                results = await target.set_many([item for _, item in pending], s.ttl_seconds)
+                still: list[tuple[int, tuple[str, str]]] = []
+                last_exc: BaseException | None = None
+                for (seq, item), res in zip(pending, results, strict=True):
+                    if isinstance(res, BaseException):
+                        still.append((seq, item))
+                        last_exc = res
+                    else:
+                        self.succeeded += 1
+                        if seq > self.last_success_seq:
+                            self.last_success_seq = seq
+                pending = still
+                if not still:
+                    break
+                self.error_count += len(still)
+                if last_exc is not None:
+                    self._record_error(last_exc)
+                if attempt >= s.max_retries or self._stop.is_set():
+                    break
+                attempt += 1
+                self.retry_count += len(still)
+                backoff = min(_MAX_BACKOFF_S, s.retry_backoff_ms / 1000 * (2 ** (attempt - 1)))
+                await sleep_or_stop(self._stop, backoff)
+        except Exception as exc:  # noqa: BLE001 - 어떤 예외든 해당 sequence는 실패로 집계
+            self._record_error(exc)
+        finally:
+            # 응답을 받지 못한 나머지(예외, 취소 포함)는 모두 실패로 집계한다.
+            for seq, _ in pending:
+                self.failed_seqs.add(seq)
+            self.failed += len(pending)
 
     def _record_error(self, exc: BaseException) -> None:
         err = classify(exc)
         self.last_error = err.text()
         self.last_error_at = _now()
 
-    def _sample(self) -> None:
-        now = time.monotonic()
-        self._samples.append((now, self.succeeded, self.succeeded + self.failed))
+    def _sample(self, now: float) -> None:
+        if self._samples and now - self._samples[-1][0] < 0.1:
+            return
+        self._samples.append((now, self.attempted, self.succeeded))
         while len(self._samples) > 2 and now - self._samples[0][0] > _RATE_WINDOW_S:
             self._samples.popleft()
 
+    @property
+    def in_flight(self) -> int:
+        return max(0, self.attempted - self.succeeded - self.failed)
+
     # ------------------------------------------------------------------ 조회
     def _rates(self) -> tuple[float, float]:
-        if self.status != RunStatus.RUNNING and self.status != RunStatus.STOPPING:
+        """최근 측정 구간의 (전송 TPS, 성공 TPS)."""
+        if self.status not in (RunStatus.RUNNING, RunStatus.STOPPING):
             return 0.0, 0.0
         now = time.monotonic()
-        base: tuple[float, int, int] | None = None
-        for sample in self._samples:
-            if now - sample[0] <= _RATE_WINDOW_S:
-                base = sample
-                break
+        base = next((x for x in self._samples if now - x[0] <= _RATE_WINDOW_S), None)
         if base is None:
-            base = (self._t_start or now, 0, 0)
-            if now - base[0] > _RATE_WINDOW_S:
-                return 0.0, 0.0
+            return 0.0, 0.0
         dt = now - base[0]
         if dt < 0.2:
             return 0.0, 0.0
-        return (self.succeeded - base[1]) / dt, (self.succeeded + self.failed - base[2]) / dt
+        return (self.attempted - base[1]) / dt, (self.succeeded - base[2]) / dt
 
     def elapsed_s(self) -> float:
         if self._t_start is None:
@@ -264,13 +299,12 @@ class IngestionRun:
 
     def snapshot(self, verification_status: str | None = None, deletion: tuple[str, str] | None = None) -> RunSnapshot:
         s = self.settings
-        current, processed_rate = self._rates()
+        send_rate, success_rate = self._rates()
         elapsed = self.elapsed_s()
-        processed = self.succeeded + self.failed
         remaining = max(0, s.total_count - self.attempted)
         eta: float | None = None
         if self.status == RunStatus.RUNNING and remaining > 0:
-            rate = min(float(s.tps), processed_rate) if processed_rate > 0 else float(s.tps)
+            rate = min(float(s.tps), send_rate) if send_rate > 0 else float(s.tps)
             eta = remaining / rate
         elif self.status.is_terminal:
             eta = 0.0
@@ -285,17 +319,18 @@ class IngestionRun:
             started_at=self.started_at,
             finished_at=self.finished_at,
             target_tps=s.tps,
-            current_tps=round(current, 1),
-            processed_tps=round(processed_rate, 1),
-            average_tps=round(processed / elapsed, 1) if elapsed > 0 else 0.0,
-            below_target=running and processed_rate < s.tps * 0.9,
+            current_tps=round(send_rate, 1),
+            success_tps=round(success_rate, 1),
+            average_tps=round(self.attempted / elapsed, 1) if elapsed > 0 else 0.0,
+            below_target=running and send_rate < s.tps * 0.9,
             total_count=s.total_count,
             attempted=self.attempted,
             succeeded=self.succeeded,
             failed=self.failed,
+            dropped=self.dropped,
             in_flight=self.in_flight,
             remaining=remaining,
-            progress_pct=round(processed / s.total_count * 100, 2),
+            progress_pct=round(self.attempted / s.total_count * 100, 2),
             elapsed_s=round(elapsed, 1),
             eta_s=round(eta, 1) if eta is not None else None,
             last_attempted_seq=self.last_attempted_seq,

@@ -172,6 +172,7 @@ function buildSettings() {
     ttl_seconds: v("ttl_seconds").value ? num("ttl_seconds") : null,
     batch_max: num("batch_max"),
     max_retries: num("max_retries"),
+    max_in_flight: num("max_in_flight"),
     retry_backoff_ms: num("retry_backoff_ms"),
     catch_up: v("catch_up").checked,
   };
@@ -255,9 +256,12 @@ function renderRun(r) {
   setText("#r-conn", `${c.mode} · ${c.endpoint || (c.sentinels || c.nodes || []).join(", ")}${c.master_name ? " · " + c.master_name : ""} · prefix ${r.settings.key_prefix}`);
   const pct = Math.min(100, r.progress_pct);
   $("#r-bar").style.width = `${pct}%`;
-  setText("#r-pct", `${pct.toFixed(1)}%  (${fmtNum(r.succeeded + r.failed)} / ${fmtNum(r.total_count)})`);
+  setText("#r-pct", `${pct.toFixed(1)}%  (전송 ${fmtNum(r.attempted)} / ${fmtNum(r.total_count)})`);
   setText("#r-target-tps", fmtNum(r.target_tps));
   setText("#r-cur-tps", fmtNum(Math.round(r.current_tps)));
+  setText("#r-ok-tps", fmtNum(Math.round(r.success_tps)));
+  setText("#r-inflight", fmtNum(r.in_flight));
+  setText("#r-dropped", fmtNum(r.dropped));
   setText("#r-avg-tps", fmtNum(Math.round(r.average_tps)));
   setText("#r-total", fmtNum(r.total_count));
   setText("#r-succ", fmtNum(r.succeeded));

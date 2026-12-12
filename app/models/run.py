@@ -33,7 +33,18 @@ class RunSettings(BaseModel):
     value_padding_bytes: int = Field(default=0, ge=0, le=65536, description="Value에 덧붙일 더미 데이터 크기")
     ttl_seconds: int | None = Field(default=None, ge=1, le=60 * 60 * 24 * 30, description="키 TTL(없으면 만료 없음)")
     batch_max: int = Field(default=200, ge=1, le=5000, description="파이프라인 1회 최대 명령 수")
-    max_retries: int = Field(default=3, ge=0, le=10, description="실패 명령 재시도 횟수(무한 재시도 금지)")
+    max_retries: int = Field(
+        default=0,
+        ge=0,
+        le=10,
+        description="실패 명령 재시도 횟수. 기본 0(한 번만 전송). 재시도는 백그라운드에서만 하며 전송 스케줄을 막지 않는다.",
+    )
+    max_in_flight: int = Field(
+        default=1000,
+        ge=1,
+        le=20000,
+        description="응답을 기다리는 파이프라인의 최대 동시 개수. 초과분은 전송하지 않고 실패(dropped)로 집계",
+    )
     retry_backoff_ms: int = Field(default=200, ge=10, le=5000)
     catch_up: bool = Field(
         default=False,
@@ -75,15 +86,16 @@ class RunSnapshot(BaseModel):
     started_at: datetime | None
     finished_at: datetime | None
     target_tps: int
-    current_tps: float = Field(description="최근 측정 구간의 성공 쓰기 TPS")
-    processed_tps: float = Field(description="최근 측정 구간의 처리(성공+실패) TPS")
+    current_tps: float = Field(description="최근 측정 구간의 전송 TPS(응답과 무관하게 보낸 속도)")
+    success_tps: float = Field(description="최근 측정 구간의 성공 응답 TPS")
     average_tps: float
     below_target: bool = Field(description="실제 TPS가 목표보다 눈에 띄게 낮음")
     total_count: int
     attempted: int
     succeeded: int
     failed: int
-    in_flight: int
+    dropped: int = Field(description="동시 전송 한도 초과로 보내지 못하고 실패 처리한 수(failed에 포함)")
+    in_flight: int = Field(description="전송했지만 아직 응답을 받지 못한 수")
     remaining: int
     progress_pct: float
     elapsed_s: float
