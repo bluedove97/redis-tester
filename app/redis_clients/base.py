@@ -1,0 +1,159 @@
+"""Redis 접근 추상화.
+
+서비스 계층(입력/검증/삭제)은 이 인터페이스만 사용한다. 이 애플리케이션이 실행하는
+Redis 명령은 PING/INFO/SET/GET/SCAN/UNLINK(DEL)/CLUSTER INFO 등으로 제한되며,
+사용자 입력을 명령 문자열로 조합하지 않는다(모든 인자는 개별 파라미터로 전달).
+"""
+
+from __future__ import annotations
+
+import abc
+import logging
+from collections.abc import AsyncIterator, Sequence
+from typing import Any
+
+from redis import exceptions as rex
+
+from app.models.connection import _CommonOptions
+
+logger = logging.getLogger(__name__)
+
+# 개별 명령 결과: 성공 값 또는 예외 객체
+Result = Any
+
+
+def common_connection_kwargs(cfg: _CommonOptions) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "username": cfg.username,
+        "password": cfg.password.get_secret_value() if cfg.password else None,
+        "socket_timeout": cfg.socket_timeout,
+        "socket_connect_timeout": cfg.connect_timeout,
+        "decode_responses": True,
+        "client_name": "redis-tester",
+    }
+    kwargs.update(tls_kwargs(cfg))
+    return kwargs
+
+
+def tls_kwargs(cfg: _CommonOptions) -> dict[str, Any]:
+    tls = cfg.tls
+    if not tls.enabled:
+        return {}
+    kwargs: dict[str, Any] = {
+        "ssl": True,
+        "ssl_cert_reqs": "required" if tls.verify_cert else "none",
+        "ssl_check_hostname": tls.verify_cert and tls.check_hostname,
+    }
+    if tls.ca_cert_pem:
+        kwargs["ssl_ca_data"] = tls.ca_cert_pem
+    return kwargs
+
+
+def _is_unknown_command(value: object) -> bool:
+    return isinstance(value, rex.ResponseError) and "unknown command" in str(value).lower()
+
+
+class RedisTarget(abc.ABC):
+    """모드별 Redis 클라이언트를 감싼 공통 작업 인터페이스."""
+
+    mode: str
+
+    def __init__(self) -> None:
+        self._use_del = False
+
+    @property
+    @abc.abstractmethod
+    def client(self) -> Any: ...
+
+    @abc.abstractmethod
+    async def connect(self) -> None:
+        """연결/토폴로지 초기화. 실패 시 예외를 그대로 전파한다."""
+
+    @abc.abstractmethod
+    async def describe(self) -> dict[str, Any]:
+        """연결 테스트 화면에 보여줄 정보(버전, 역할, 노드 수 등)."""
+
+    @abc.abstractmethod
+    def scan_keys(self, pattern: str, count: int) -> AsyncIterator[list[str]]:
+        """모든 primary를 대상으로 SCAN MATCH 결과를 batch 단위로 반환한다."""
+
+    async def close(self) -> None:
+        try:
+            await self.client.aclose()
+        except Exception:  # noqa: BLE001 - 종료 시 오류는 무시
+            logger.debug("close failed", exc_info=True)
+
+    async def ping(self) -> None:
+        await self.client.ping()
+
+    async def _execute(self, build: Any, size: int) -> list[Result]:
+        """비트랜잭션 파이프라인 실행. 파이프라인 전체가 실패하면 모든 항목에 같은 예외를 채운다."""
+        pipe = self.client.pipeline(transaction=False) if self.mode != "cluster" else self.client.pipeline()
+        build(pipe)
+        try:
+            results = await pipe.execute(raise_on_error=False)
+        except Exception as exc:  # noqa: BLE001 - 호출자가 항목별로 집계
+            return [exc] * size
+        finally:
+            reset = getattr(pipe, "reset", None)
+            if reset is not None:
+                try:
+                    res = reset()
+                    if hasattr(res, "__await__"):
+                        await res
+                except Exception:  # noqa: BLE001
+                    pass
+        if len(results) != size:
+            err = rex.RedisError(f"pipeline returned {len(results)} results for {size} commands")
+            return [err] * size
+        return list(results)
+
+    async def set_many(self, items: Sequence[tuple[str, str]], ttl_seconds: int | None) -> list[Result]:
+        """SET은 같은 key/value로 반복해도 결과가 같으므로 재시도에 대해 멱등적이다."""
+
+        def build(pipe: Any) -> None:
+            for key, value in items:
+                pipe.set(key, value, ex=ttl_seconds)
+
+        return await self._execute(build, len(items))
+
+    async def get_many(self, keys: Sequence[str]) -> list[Result]:
+        def build(pipe: Any) -> None:
+            for key in keys:
+                pipe.get(key)
+
+        return await self._execute(build, len(keys))
+
+    async def delete_many(self, keys: Sequence[str]) -> list[Result]:
+        """UNLINK 우선, 미지원(unknown command)이면 DEL로 전환한다.
+
+        Cluster에서 여러 키 명령은 CROSSSLOT 오류가 나므로 키마다 개별 명령으로 보낸다.
+        (async ClusterPipeline의 ``unlink()``/``delete()``는 다중 키 분할용 코루틴이라
+        파이프라인에 쌓이지 않으므로 ``execute_command``로 단일 키 명령을 직접 넣는다.)
+        """
+
+        def build(command: str) -> Any:
+            return lambda p: [p.execute_command(command, k) for k in keys]
+
+        if not self._use_del:
+            results = await self._execute(build("UNLINK"), len(keys))
+            if not any(_is_unknown_command(r) for r in results):
+                return results
+            logger.info("UNLINK not supported, falling back to DEL", extra={"mode": self.mode})
+            self._use_del = True
+        return await self._execute(build("DEL"), len(keys))
+
+    @property
+    def delete_command(self) -> str:
+        return "DEL" if self._use_del else "UNLINK"
+
+
+async def info_summary(client: Any, **kwargs: Any) -> dict[str, Any]:
+    info = await client.info("server", **kwargs)
+    repl = await client.info("replication", **kwargs)
+    return {
+        "redis_version": info.get("redis_version"),
+        "redis_mode": info.get("redis_mode"),
+        "role": repl.get("role"),
+        "connected_slaves": repl.get("connected_slaves"),
+    }

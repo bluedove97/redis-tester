@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Redis Failover 데이터 무결성 테스트</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <h1>Redis Failover 데이터 무결성 테스트</h1>
+  <span class="hint">순차 sequence 입력 · 누락 검증 · 테스트 데이터 삭제</span>
+</header>
+
+<main>
+  <!-- 1. 연결 -->
+  <section class="card" id="connection-card">
+    <h2><span class="step">1</span> Redis 연결</h2>
+    <form id="conn-form" autocomplete="off" onsubmit="return false">
+      <div class="mode-tabs" role="tablist">
+        <label><input type="radio" name="mode" value="standalone" checked> Standalone</label>
+        <label><input type="radio" name="mode" value="sentinel"> Sentinel</label>
+        <label><input type="radio" name="mode" value="cluster"> Cluster</label>
+      </div>
+
+      <div class="mode-panel" data-mode="standalone">
+        <div class="grid">
+          <label>Host <input name="sa_host" placeholder="127.0.0.1" required></label>
+          <label>Port <input name="sa_port" type="number" min="1" max="65535" value="6379"></label>
+          <label>Database <input name="sa_db" type="number" min="0" value="0"></label>
+        </div>
+      </div>
+
+      <div class="mode-panel" data-mode="sentinel" hidden>
+        <div class="field-label">Sentinel 노드 <small>(1개 이상)</small></div>
+        <div class="node-list" id="sentinel-nodes"></div>
+        <button type="button" class="btn small" data-add-node="sentinel-nodes" data-default-port="26379">+ Sentinel 노드 추가</button>
+        <div class="grid">
+          <label>Master name <input name="se_master" placeholder="mymaster"></label>
+          <label>Database <input name="se_db" type="number" min="0" value="0"></label>
+        </div>
+        <details>
+          <summary>Sentinel 인증정보 (Redis 인증정보와 다를 때)</summary>
+          <div class="grid">
+            <label>Sentinel Username <input name="se_user" autocomplete="off"></label>
+            <label>Sentinel Password <input name="se_pass" type="password" autocomplete="new-password"></label>
+          </div>
+        </details>
+      </div>
+
+      <div class="mode-panel" data-mode="cluster" hidden>
+        <div class="field-label">시작 노드 <small>(1개 이상, 여러 개 권장)</small></div>
+        <div class="node-list" id="cluster-nodes"></div>
+        <button type="button" class="btn small" data-add-node="cluster-nodes" data-default-port="6379">+ 시작 노드 추가</button>
+        <p class="hint">Cluster는 DB 0만 지원합니다. 한 shard가 Failover 중이어도 나머지 shard에는 계속 기록합니다.</p>
+      </div>
+
+      <div class="grid">
+        <label>Username <input name="username" autocomplete="off" placeholder="(선택)"></label>
+        <label>Password <input name="password" type="password" autocomplete="new-password" placeholder="(선택)"></label>
+        <label>연결 timeout(초) <input name="connect_timeout" type="number" step="0.1" min="0.1" value="3"></label>
+        <label>Socket timeout(초) <input name="socket_timeout" type="number" step="0.1" min="0.1" value="3"></label>
+      </div>
+      <details>
+        <summary>TLS</summary>
+        <div class="grid">
+          <label class="check"><input type="checkbox" name="tls_enabled"> TLS 사용</label>
+          <label class="check"><input type="checkbox" name="tls_verify" checked> 서버 인증서 검증</label>
+          <label class="check"><input type="checkbox" name="tls_hostname" checked> 호스트명 검증</label>
+        </div>
+        <label>CA 인증서 (PEM, 선택) <textarea name="tls_ca" rows="3" placeholder="-----BEGIN CERTIFICATE-----"></textarea></label>
+      </details>
+      <div class="actions">
+        <button type="button" class="btn primary" id="btn-conn-test">연결 테스트</button>
+        <span id="conn-status" class="status-line"></span>
+      </div>
+      <pre id="conn-details" class="details" hidden></pre>
+    </form>
+  </section>
+
+  <!-- 2. 테스트 설정 -->
+  <section class="card" id="settings-card">
+    <h2><span class="step">2</span> 입력 설정</h2>
+    <p class="hint" id="settings-lock">연결 테스트에 성공하면 활성화됩니다.</p>
+    <fieldset id="settings-fieldset" disabled>
+      <div class="grid">
+        <label>목표 TPS <input name="tps" type="number" min="1" value="1000"></label>
+        <label>총 입력 건수 <input name="total_count" type="number" min="1" value="100000"></label>
+        <label>Key prefix <input name="key_prefix" value="redis-test" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}"></label>
+        <label>Sequence 자릿수 <input name="sequence_width" type="number" min="6" max="20" value="12"></label>
+      </div>
+      <details>
+        <summary>고급 옵션</summary>
+        <div class="grid">
+          <label>Value 추가 크기(byte) <input name="value_padding_bytes" type="number" min="0" max="65536" value="0"></label>
+          <label>TTL(초, 비우면 없음) <input name="ttl_seconds" type="number" min="1"></label>
+          <label>파이프라인 최대 건수 <input name="batch_max" type="number" min="1" max="5000" value="200"></label>
+          <label>재시도 횟수 <input name="max_retries" type="number" min="0" max="10" value="3"></label>
+          <label>재시도 backoff(ms) <input name="retry_backoff_ms" type="number" min="10" max="5000" value="200"></label>
+          <label class="check"><input type="checkbox" name="catch_up"> 지연 후 밀린 건수 몰아서 전송</label>
+        </div>
+      </details>
+      <p class="hint">키 예시: <code id="key-preview"></code></p>
+      <div class="actions">
+        <button type="button" class="btn primary" id="btn-start">데이터 입력 시작</button>
+      </div>
+    </fieldset>
+  </section>
+
+  <!-- 3. 실행 현황 -->
+  <section class="card" id="run-card">
+    <h2><span class="step">3</span> 실행 현황</h2>
+    <div class="actions">
+      <label class="inline">실행 선택
+        <select id="run-select"><option value="">(실행 없음)</option></select>
+      </label>
+      <button type="button" class="btn small" id="btn-refresh-runs">목록 새로고침</button>
+      <span id="sse-status" class="badge muted">미연결</span>
+    </div>
+    <div id="run-view" hidden>
+      <div class="run-head">
+        <code id="r-run-id"></code>
+        <span id="r-status" class="badge"></span>
+        <span id="r-conn" class="muted small"></span>
+        <button type="button" class="btn danger small" id="btn-stop">입력 중단</button>
+      </div>
+      <div class="progress"><div id="r-bar"></div><span id="r-pct"></span></div>
+      <div class="stats">
+        <div><b id="r-target-tps"></b><span>목표 TPS</span></div>
+        <div><b id="r-cur-tps"></b><span>실제 TPS (최근 3초)</span></div>
+        <div><b id="r-avg-tps"></b><span>평균 TPS</span></div>
+        <div><b id="r-total"></b><span>목표 건수</span></div>
+        <div><b id="r-succ" class="ok"></b><span>성공</span></div>
+        <div><b id="r-fail" class="bad"></b><span>실패</span></div>
+        <div><b id="r-remaining"></b><span>남은 건수</span></div>
+        <div><b id="r-elapsed"></b><span>경과 시간</span></div>
+        <div><b id="r-eta"></b><span>예상 잔여 시간</span></div>
+        <div><b id="r-last-seq"></b><span>마지막 시도 sequence</span></div>
+        <div><b id="r-last-ok"></b><span>마지막 성공 sequence</span></div>
+        <div><b id="r-retry"></b><span>재시도 / 오류 응답</span></div>
+      </div>
+      <p id="r-below" class="warn" hidden>실제 TPS가 목표보다 낮습니다. Redis 응답 지연·네트워크 상태 또는 파이프라인 크기를 확인하세요.</p>
+      <p id="r-error" class="error" hidden></p>
+      <div id="r-failed-ranges" class="small muted"></div>
+    </div>
+  </section>
+
+  <!-- 4. 검증 -->
+  <section class="card" id="verify-card">
+    <h2><span class="step">4</span> 데이터 누락 검증</h2>
+    <p class="hint">입력이 끝난(완료/중단/실패) 실행만 검증할 수 있습니다. Failover 직후라면 대기 시간을 두거나 검증을 다시 실행하세요.</p>
+    <fieldset id="verify-fieldset" disabled>
+      <div class="grid">
+        <label>검증 전 대기(초) <input name="wait_seconds" type="number" min="0" max="3600" value="0"></label>
+        <label>검사 범위
+          <select name="scope">
+            <option value="attempted">1 ~ 마지막 시도 sequence</option>
+            <option value="target">1 ~ 목표 건수 전체</option>
+          </select>
+        </label>
+        <label>Batch 크기 <input name="batch_size" type="number" min="10" max="5000" value="500"></label>
+        <label>초당 최대 키 수 (0=제한 없음) <input name="max_keys_per_sec" type="number" min="0" value="20000"></label>
+        <label class="check"><input type="checkbox" name="check_values" checked> Value의 sequence/run_id 확인</label>
+      </div>
+      <div class="actions">
+        <button type="button" class="btn primary" id="btn-verify">검증 실행</button>
+        <button type="button" class="btn small" id="btn-verify-stop">검증 중단</button>
+      </div>
+    </fieldset>
+    <div id="verify-view" hidden>
+      <div class="run-head"><span id="v-status" class="badge"></span><span id="v-range" class="muted small"></span></div>
+      <div class="progress"><div id="v-bar"></div><span id="v-pct"></span></div>
+      <div class="stats">
+        <div><b id="v-total"></b><span>검사 대상</span></div>
+        <div><b id="v-present" class="ok"></b><span>존재</span></div>
+        <div><b id="v-missing" class="bad"></b><span>누락</span></div>
+        <div><b id="v-loss"></b><span>유실률(누락/검사대상)</span></div>
+        <div><b id="v-ack-missing" class="bad"></b><span>성공 응답 후 누락 (실제 유실)</span></div>
+        <div><b id="v-ack-loss"></b><span>실제 유실률(÷성공 건수)</span></div>
+        <div><b id="v-wf"></b><span>쓰기 실패로 인한 누락</span></div>
+        <div><b id="v-na"></b><span>미시도 범위 누락</span></div>
+        <div><b id="v-pwf"></b><span>실패 집계됐지만 존재</span></div>
+        <div><b id="v-mismatch" class="bad"></b><span>Value 불일치</span></div>
+        <div><b id="v-unknown"></b><span>확인 불가(오류)</span></div>
+        <div><b id="v-times"></b><span>검사 시작 ~ 종료</span></div>
+      </div>
+      <p class="note" id="v-note"></p>
+      <p id="v-error" class="error" hidden></p>
+      <div id="v-missing-box" hidden>
+        <h3>누락 sequence</h3>
+        <div class="small muted" id="v-missing-ranges"></div>
+        <div class="actions">
+          <button type="button" class="btn small" id="btn-miss-prev">이전</button>
+          <span id="v-page-info" class="small"></span>
+          <button type="button" class="btn small" id="btn-miss-next">다음</button>
+          <a id="v-csv" class="btn small" href="#">CSV 다운로드</a>
+        </div>
+        <table class="table"><thead><tr><th>sequence</th><th>key</th></tr></thead><tbody id="v-missing-rows"></tbody></table>
+      </div>
+      <div id="v-mismatch-box" hidden>
+        <h3>Value 불일치 샘플</h3>
+        <table class="table"><thead><tr><th>sequence</th><th>사유</th></tr></thead><tbody id="v-mismatch-rows"></tbody></table>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5. 삭제 -->
+  <section class="card danger-zone" id="delete-card">
+    <h2><span class="step">5</span> 테스트 데이터 삭제</h2>
+    <p class="warn"><b>주의:</b> 이 기능은 <b>이 도구가 생성한 테스트 데이터</b>만 삭제합니다. 키 형식
+      <code>&lt;prefix&gt;:&lt;run_id&gt;:&lt;sequence&gt;</code>와 정확히 일치하는 키만 SCAN으로 찾아 UNLINK(미지원 시 DEL)합니다.
+      운영 Redis에 연결되어 있지 않은지 다시 확인하세요.</p>
+    <h3>선택한 실행의 데이터 삭제</h3>
+    <div class="actions">
+      <button type="button" class="btn danger" id="btn-delete-run" disabled>선택한 실행 데이터 삭제…</button>
+      <button type="button" class="btn small" id="btn-delete-stop" hidden>삭제 중단</button>
+    </div>
+    <div id="delete-view" hidden>
+      <div class="run-head"><span id="d-status" class="badge"></span><code id="d-pattern"></code></div>
+      <div class="stats">
+        <div><b id="d-scanned"></b><span>SCAN 키</span></div>
+        <div><b id="d-matched"></b><span>대상 키</span></div>
+        <div><b id="d-deleted" class="ok"></b><span>삭제</span></div>
+        <div><b id="d-foreign"></b><span>형식 불일치로 제외</span></div>
+        <div><b id="d-errors" class="bad"></b><span>오류</span></div>
+        <div><b id="d-cmd"></b><span>삭제 명령 / 순회</span></div>
+      </div>
+      <p id="d-error" class="error" hidden></p>
+    </div>
+
+    <details class="prefix-delete">
+      <summary>Prefix 전체 삭제 (여러 실행의 데이터를 한 번에 삭제)</summary>
+      <p class="hint">현재 연결 설정(1번)으로 접속해 <code>&lt;prefix&gt;:*:*</code>를 SCAN하고, 이 도구의 키 형식과 일치하는 키만 삭제합니다.</p>
+      <div class="grid">
+        <label>Key prefix <input id="prefix-del-input" value="redis-test"></label>
+      </div>
+      <div class="actions">
+        <button type="button" class="btn danger" id="btn-delete-prefix">Prefix 전체 삭제…</button>
+      </div>
+      <div id="prefix-delete-view" class="small"></div>
+    </details>
+  </section>
+</main>
+
+<dialog id="confirm-dialog">
+  <form method="dialog">
+    <h3 id="cd-title">삭제 확인</h3>
+    <p class="warn">테스트용 데이터 삭제입니다. 되돌릴 수 없습니다.</p>
+    <dl id="cd-info" class="info"></dl>
+    <label><span id="cd-prompt"></span><input id="cd-input" autocomplete="off"></label>
+    <div class="actions">
+      <button value="cancel" class="btn">취소</button>
+      <button value="ok" class="btn danger" id="cd-ok" disabled>삭제</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
