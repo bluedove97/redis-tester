@@ -14,8 +14,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import UTC, datetime
+from datetime import datetime
 
+from app.core import clock
 from app.models.verification import JobStatus, Mismatch, VerificationSnapshot, VerifyRequest
 from app.redis_clients.base import RedisTarget
 from app.redis_clients.errors import classify
@@ -35,7 +36,7 @@ NOTE = (
 
 
 def _now() -> datetime:
-    return datetime.now(UTC)
+    return clock.now()
 
 
 class VerificationJob:

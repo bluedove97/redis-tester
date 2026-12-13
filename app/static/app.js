@@ -498,6 +498,220 @@ function pollPrefixDeletion(jobId) {
   state.prefixPoll = setInterval(tick, 500);
 }
 
+// ---------------------------------------------------------------- 데이터 조회 팝업
+const bDialog = $("#browse-dialog");
+const bForm = $("#browse-form");
+const bState = {
+  params: null,       // 마지막 [조회] 시점의 조건(페이지 이동은 이 조건으로만 한다)
+  cursors: [null],    // scan 모드: 각 페이지의 시작 cursor (0번 = 처음)
+  pageIdx: 0,
+  seqFrom: 1,
+  runs: new Map(),    // run_id -> 실행 정보(자릿수/목표 건수 자동 입력용)
+  busy: false,
+};
+const CHECK_LABEL = { ok: "정상", missing: "없음", mismatch: "값 불일치", invalid: "형식 오류", error: "조회 오류" };
+
+function connLabel(conn) {
+  const ep = conn.host ? `${conn.host}:${conn.port}` : (conn.sentinels || conn.nodes || []).map((n) => `${n.host}:${n.port}`).join(", ");
+  return `${conn.mode} · ${ep}${conn.master_name ? " · " + conn.master_name : ""}`;
+}
+const bMode = () => $("input[name=b_mode]:checked", bForm).value;
+function bShowMode() {
+  const seq = bMode() === "sequence";
+  $$(".b-only-seq", bDialog).forEach((el) => { el.hidden = !seq; });
+  $$(".b-only-scan", bDialog).forEach((el) => { el.hidden = seq; });
+}
+$$("input[name=b_mode]").forEach((r) => r.addEventListener("change", bShowMode));
+
+function bApplyKnownRun() {
+  const r = bState.runs.get(bForm.elements.b_run.value.trim());
+  if (!r) return;
+  bForm.elements.b_prefix.value = r.settings.key_prefix;
+  bForm.elements.b_width.value = r.settings.sequence_width;
+}
+bForm.elements.b_run.addEventListener("change", bApplyKnownRun);
+
+$("#btn-browse").addEventListener("click", async () => {
+  if (!state.testedConn) return;
+  setText("#b-conn", connLabel(JSON.parse(state.testedConn)));
+  const f = bForm.elements;
+  if (!bState.params) {
+    f.b_prefix.value = buildSettings().key_prefix || "redis-test";
+    if (state.runId) f.b_run.value = state.runId;
+  }
+  try {
+    const runs = await api("GET", "/api/runs");
+    bState.runs = new Map(runs.map((r) => [r.run_id, r]));
+    $("#b-run-list").replaceChildren(...runs.map((r) => {
+      const o = document.createElement("option");
+      o.value = r.run_id;
+      o.label = `${r.settings.key_prefix} · ${r.status} · ${fmtNum(r.total_count)}건`;
+      return o;
+    }));
+  } catch { /* 실행 목록이 없어도 직접 입력해 조회할 수 있다 */ }
+  if (!bState.params) bApplyKnownRun();
+  bShowMode();
+  bDialog.showModal();
+});
+$("#b-close").addEventListener("click", () => bDialog.close());
+
+bForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const f = bForm.elements;
+  const mode = bMode();
+  const params = {
+    connection: JSON.parse(state.testedConn),
+    mode,
+    key_prefix: f.b_prefix.value.trim(),
+    run_id: f.b_run.value.trim() || null,
+    page_size: Number(f.b_size.value),
+    include_ttl: f.b_ttl.checked,
+  };
+  if (mode === "scan") {
+    params.sequence = f.b_seq.value ? Number(f.b_seq.value) : null;
+  } else {
+    params.sequence_width = Number(f.b_width.value) || 12;
+    if (!params.run_id) { bStatus("Sequence 범위 조회에는 run_id가 필요합니다.", true); return; }
+  }
+  bState.params = params;
+  bState.cursors = [null];
+  bState.pageIdx = 0;
+  $("#b-detail").hidden = true;
+  if (mode === "scan") bLoadScan(0);
+  else bLoadSeq(Math.max(1, Number(f.b_from.value) || 1));
+});
+
+function bStatus(msg, bad = false) {
+  const st = $("#b-status");
+  st.className = `small ${bad ? "bad" : "muted"}`;
+  st.textContent = msg;
+}
+
+function bSetBusy(on) {
+  bState.busy = on;
+  ["#b-search", "#b-first", "#b-prev", "#b-next", "#b-goto-btn"].forEach((s) => { $(s).disabled = on; });
+  if (on) bStatus("조회 중…");
+}
+
+async function bRequest(extra) {
+  bSetBusy(true);
+  try {
+    const page = await api("POST", "/api/browse", { ...bState.params, ...extra });
+    bRender(page);
+    return page;
+  } catch (e) {
+    bStatus(`✖ ${e.message}`, true);
+    return null;
+  } finally {
+    bSetBusy(false);
+  }
+}
+
+async function bLoadScan(idx) {
+  const page = await bRequest({ cursor: bState.cursors[idx] });
+  if (!page) { bPager(); return; }
+  bState.pageIdx = idx;
+  bState.cursors.length = idx + 1;
+  if (page.next_cursor) bState.cursors.push(page.next_cursor);
+  bStatus(`${fmtNum(page.items.length)}건 · SCAN ${fmtNum(page.scan_calls)}회 (훑은 키 ${fmtNum(page.scanned_keys)}${page.skipped_foreign ? `, 형식 불일치 제외 ${fmtNum(page.skipped_foreign)}` : ""}) · ${page.elapsed_ms}ms · 패턴 ${page.pattern}`);
+  bPager(page);
+}
+
+function bKnownTotal() {
+  const r = bState.params && bState.runs.get(bState.params.run_id || "");
+  return r ? r.total_count : null;
+}
+
+async function bLoadSeq(from) {
+  const page = await bRequest({ seq_from: from });
+  if (!page) { bPager(); return; }
+  bState.seqFrom = page.seq_from;
+  bStatus(`sequence ${fmtNum(page.seq_from)} ~ ${fmtNum(page.seq_to)} · 존재 ${fmtNum(page.present)} · 없음 ${fmtNum(page.missing)} · ${page.elapsed_ms}ms`);
+  bPager(page);
+}
+
+function bPager(page) {
+  const p = bState.params;
+  const label = $("#b-page");
+  if (!p) { label.textContent = ""; return; }
+  if (p.mode === "scan") {
+    label.textContent = `페이지 ${bState.pageIdx + 1}${page && !page.has_more ? " (마지막)" : ""}`;
+    $("#b-first").disabled = $("#b-prev").disabled = bState.pageIdx === 0;
+    $("#b-next").disabled = bState.cursors.length <= bState.pageIdx + 1;
+  } else {
+    const size = p.page_size, total = bKnownTotal();
+    const cur = Math.floor((bState.seqFrom - 1) / size) + 1;
+    label.textContent = total ? `페이지 ${fmtNum(cur)} / ${fmtNum(Math.ceil(total / size))} (목표 ${fmtNum(total)}건)` : `페이지 ${fmtNum(cur)}`;
+    $("#b-first").disabled = $("#b-prev").disabled = bState.seqFrom <= 1;
+    $("#b-next").disabled = (page && !page.has_more) || (total !== null && bState.seqFrom + size > total);
+    $("#b-goto").value = cur;
+  }
+}
+
+$("#b-first").addEventListener("click", () => {
+  if (bState.params.mode === "scan") bLoadScan(0); else bLoadSeq(1);
+});
+$("#b-prev").addEventListener("click", () => {
+  if (bState.params.mode === "scan") bLoadScan(Math.max(0, bState.pageIdx - 1));
+  else bLoadSeq(Math.max(1, bState.seqFrom - bState.params.page_size));
+});
+$("#b-next").addEventListener("click", () => {
+  if (bState.params.mode === "scan") bLoadScan(bState.pageIdx + 1);
+  else bLoadSeq(bState.seqFrom + bState.params.page_size);
+});
+$("#b-goto-btn").addEventListener("click", () => {
+  if (!bState.params || bState.params.mode !== "sequence") return;
+  const n = Math.max(1, Number($("#b-goto").value) || 1);
+  bLoadSeq((n - 1) * bState.params.page_size + 1);
+});
+["#b-first", "#b-prev", "#b-next"].forEach((s) => { $(s).disabled = true; });
+
+function bRender(page) {
+  const tb = $("#b-rows");
+  $("#b-detail").hidden = true;
+  if (!page.items.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 6; td.className = "muted";
+    td.textContent = page.has_more ? "이 구간에서는 일치하는 키가 없습니다. [다음]으로 계속 찾을 수 있습니다." : "일치하는 키가 없습니다.";
+    tr.appendChild(td);
+    tb.replaceChildren(tr);
+    return;
+  }
+  tb.replaceChildren(...page.items.map((it) => {
+    const tr = row([it.sequence, it.key, "", it.ttl === null ? "-" : it.ttl === -1 ? "없음" : `${fmtNum(it.ttl)}s`, it.created_at || "-", it.value ?? ""]);
+    const cells = tr.children;
+    cells[1].className = "key";
+    cells[5].className = "val";
+    const tag = document.createElement("span");
+    tag.className = `tag ${it.check}`;
+    tag.textContent = CHECK_LABEL[it.check] || it.check;
+    if (it.check_detail) tag.title = it.check_detail;
+    cells[2].appendChild(tag);
+    if (!it.exists) tr.classList.add("missing");
+    tr.addEventListener("click", () => {
+      $$("#b-rows tr.selected").forEach((r) => r.classList.remove("selected"));
+      tr.classList.add("selected");
+      bShowDetail(it);
+    });
+    return tr;
+  }));
+}
+
+function bShowDetail(it) {
+  $("#b-detail").hidden = false;
+  setText("#b-detail-key", it.key);
+  let text;
+  if (!it.exists) {
+    text = it.check === "error" ? `조회 오류: ${it.check_detail}` : "(키가 존재하지 않습니다)";
+  } else {
+    try { text = JSON.stringify(JSON.parse(it.value), null, 2); } catch { text = it.value; }
+    const meta = [`크기 ${fmtNum(it.value_bytes)} bytes`, it.value_truncated ? "앞부분만 표시" : null, it.check_detail ? `확인 결과: ${it.check_detail}` : null].filter(Boolean);
+    text += `\n\n— ${meta.join(" · ")}`;
+  }
+  setText("#b-detail-value", text);
+}
+
 // ---------------------------------------------------------------- 초기화
 showModePanels();
 refreshRuns().then((runs) => {

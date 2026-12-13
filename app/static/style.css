@@ -1,10 +1,20 @@
+/* 내부망에서도 같은 모양으로 보이도록 폰트를 함께 배포한다(외부 CDN 미사용). 라이선스: fonts/*-LICENSE.txt (SIL OFL 1.1) */
+@font-face { font-family: "Pretendard"; src: url("fonts/PretendardVariable.woff2") format("woff2"); font-weight: 45 920; font-style: normal; font-display: swap; }
+@font-face { font-family: "IBM Plex Mono"; src: url("fonts/IBMPlexMono-400.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: swap; }
+@font-face { font-family: "IBM Plex Mono"; src: url("fonts/IBMPlexMono-500.woff2") format("woff2"); font-weight: 500; font-style: normal; font-display: swap; }
+@font-face { font-family: "IBM Plex Mono"; src: url("fonts/IBMPlexMono-600.woff2") format("woff2"); font-weight: 600; font-style: normal; font-display: swap; }
+
 :root {
   --bg: #f5f6f8; --card: #fff; --text: #1d2330; --muted: #6b7280; --line: #e3e6eb;
   --primary: #2457d6; --ok: #138a4b; --bad: #c62828; --warn-bg: #fff6e0; --warn: #8a5a00;
   --danger: #c62828; --danger-bg: #fff1f1;
+  --font-sans: "Pretendard", -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+  /* IBM Plex Mono는 라틴 글자만 있으므로 한글은 Pretendard로 표시된다 */
+  --font-mono: "IBM Plex Mono", "Pretendard", ui-monospace, Menlo, Consolas, monospace;
 }
 * { box-sizing: border-box; }
-body { margin: 0; font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; background: var(--bg); color: var(--text); }
+[hidden] { display: none !important; }
+body { margin: 0; font: 14px/1.5 var(--font-sans); background: var(--bg); color: var(--text); }
 .topbar { padding: 14px 24px; background: #1d2330; color: #fff; display: flex; gap: 16px; align-items: baseline; flex-wrap: wrap; }
 .topbar h1 { font-size: 18px; margin: 0; }
 .topbar .hint { color: #b9c0cc; }
@@ -19,7 +29,7 @@ label.check { flex-direction: row; align-items: center; gap: 6px; color: var(--t
 label.inline { flex-direction: row; align-items: center; gap: 8px; }
 input, select, textarea { font: inherit; padding: 6px 8px; border: 1px solid #cfd4dc; border-radius: 5px; color: var(--text); background: #fff; }
 input:invalid { border-color: var(--bad); }
-textarea { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+textarea { font-family: var(--font-mono); font-size: 12px; }
 fieldset { border: 0; padding: 0; margin: 0; }
 fieldset:disabled { opacity: .5; }
 details { margin: 8px 0; }
@@ -67,9 +77,29 @@ summary { cursor: pointer; color: var(--primary); font-size: 13px; }
 .danger-zone > h2 { color: var(--danger); }
 .danger-zone .step { background: var(--danger); }
 .table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 12px; }
-.table th, .table td { border-bottom: 1px solid var(--line); padding: 4px 6px; text-align: left; font-family: ui-monospace, Menlo, monospace; }
-code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; background: #f1f3f6; padding: 1px 5px; border-radius: 4px; }
+.table th, .table td { border-bottom: 1px solid var(--line); padding: 4px 6px; text-align: left; font-family: var(--font-mono); }
+code { font-family: var(--font-mono); font-size: 12px; background: #f1f3f6; padding: 1px 5px; border-radius: 4px; }
 dialog { border: 1px solid var(--line); border-radius: 8px; padding: 18px 22px; max-width: 560px; width: 92vw; }
 dialog::backdrop { background: rgba(0,0,0,.35); }
 dl.info { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; font-size: 13px; }
-dl.info dt { color: var(--muted); } dl.info dd { margin: 0; word-break: break-all; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+dl.info dt { color: var(--muted); } dl.info dd { margin: 0; word-break: break-all; font-family: var(--font-mono); font-size: 12px; }
+dialog.wide { max-width: 1200px; width: 96vw; max-height: 92vh; overflow: auto; }
+.dlg-head { display: flex; align-items: center; gap: 12px; }
+.dlg-head h3 { margin: 0; font-size: 16px; }
+.dlg-head #b-close { margin-left: auto; }
+.pager { border-top: 1px solid var(--line); padding-top: 10px; }
+.table-wrap { max-height: 52vh; overflow: auto; border: 1px solid var(--line); border-radius: 6px; margin-top: 8px; }
+.table-wrap .table { margin-top: 0; }
+.table-wrap thead th { position: sticky; top: 0; background: #f6f8fa; z-index: 1; }
+#b-rows tr { cursor: pointer; }
+#b-rows tr:hover { background: #f4f7ff; }
+#b-rows tr.selected { background: #e6eeff; }
+#b-rows tr.missing td { color: var(--muted); }
+#b-rows td.val { max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#b-rows td.key { white-space: nowrap; }
+.tag { display: inline-block; padding: 0 7px; border-radius: 9px; font-size: 11px; font-family: inherit; white-space: nowrap; }
+.tag.ok { background: #dcf5e6; color: var(--ok); }
+.tag.missing { background: #eef0f3; color: var(--muted); }
+.tag.mismatch, .tag.invalid, .tag.error { background: var(--danger-bg); color: var(--bad); }
+#b-detail-value { max-height: 240px; overflow: auto; }
+.pager .goto { display: inline-flex; align-items: center; gap: 6px; margin-left: 12px; }

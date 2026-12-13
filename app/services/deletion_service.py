@@ -11,9 +11,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Literal
 
+from app.core import clock
 from app.models.deletion import DeleteOptions, DeletionSnapshot
 from app.models.verification import JobStatus
 from app.redis_clients.base import RedisTarget
@@ -27,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 
 def _now() -> datetime:
-    return datetime.now(UTC)
+    return clock.now()
 
 
 class DeletionJob:

@@ -27,6 +27,8 @@ class FakeStore:
         self.down_from: float | None = None
         self.down_until: float | None = None
         self.down_latency = 0.0
+        self.ttl: dict[str, int] = {}
+        self.scan_calls = 0
 
     def is_down(self) -> bool:
         now = time.monotonic()
@@ -81,6 +83,17 @@ class FakeTarget(RedisTarget):
         if not self.store.unlink_supported and not self._use_del:
             self._use_del = True
         return [1 if self.store.data.pop(k, None) is not None else 0 for k in keys]
+
+    async def ttl_many(self, keys: Sequence[str]) -> list[Any]:
+        return [self.store.ttl.get(k, -1) if k in self.store.data else -2 for k in keys]
+
+    async def scan_once(self, node: str, cursor: int, pattern: str, count: int) -> tuple[int, list[str]]:
+        # 실제 SCAN처럼 COUNT개를 훑은 뒤 MATCH로 거른다(결과가 0건인 batch도 생긴다).
+        ordered = sorted(self.store.data)
+        window = ordered[cursor : cursor + count]
+        nxt = cursor + count if cursor + count < len(ordered) else 0
+        self.store.scan_calls += 1
+        return nxt, [k for k in window if fnmatch.fnmatchcase(k, pattern)]
 
     async def scan_keys(self, pattern: str, count: int) -> AsyncIterator[list[str]]:  # type: ignore[override]
         matched = [k for k in list(self.store.data) if fnmatch.fnmatchcase(k, pattern)]

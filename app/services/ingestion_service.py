@@ -23,9 +23,10 @@ import json
 import logging
 import time
 from collections import deque
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
+from app.core import clock
 from app.models.run import RunSettings, RunSnapshot, RunStatus
 from app.redis_clients.base import RedisTarget
 from app.redis_clients.errors import classify
@@ -43,7 +44,7 @@ _TICK_S = 0.005  # 스케줄러 최소 깨어남 간격(작은 batch로 묶기)
 
 
 def _now() -> datetime:
-    return datetime.now(UTC)
+    return clock.now()
 
 
 def build_value(seq: int, run_id: str, created_at: str, padding: str) -> str:

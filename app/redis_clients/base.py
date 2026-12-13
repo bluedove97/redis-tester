@@ -1,7 +1,7 @@
 """Redis 접근 추상화.
 
 서비스 계층(입력/검증/삭제)은 이 인터페이스만 사용한다. 이 애플리케이션이 실행하는
-Redis 명령은 PING/INFO/SET/GET/SCAN/UNLINK(DEL)/CLUSTER INFO 등으로 제한되며,
+Redis 명령은 PING/INFO/SET/GET/TTL/SCAN/UNLINK(DEL)/CLUSTER INFO 등으로 제한되며,
 사용자 입력을 명령 문자열로 조합하지 않는다(모든 인자는 개별 파라미터로 전달).
 """
 
@@ -133,6 +133,18 @@ class RedisTarget(abc.ABC):
 
     async def get_many(self, keys: Sequence[str]) -> list[Result]:
         return await self._execute([("GET", key) for key in keys])
+
+    async def ttl_many(self, keys: Sequence[str]) -> list[Result]:
+        return await self._execute([("TTL", key) for key in keys])
+
+    def scan_node_names(self) -> list[str]:
+        """페이지 단위 SCAN에서 순회할 노드 이름 목록(Standalone/Sentinel은 접속 대상 하나)."""
+        return ["main"]
+
+    async def scan_once(self, node: str, cursor: int, pattern: str, count: int) -> tuple[int, list[str]]:
+        """지정 노드에 SCAN 1회를 실행해 (다음 cursor, keys)를 반환한다."""
+        next_cursor, keys = await self.client.scan(cursor=cursor, match=pattern, count=count)
+        return int(next_cursor), list(keys)
 
     async def delete_many(self, keys: Sequence[str]) -> list[Result]:
         """UNLINK 우선, 미지원(unknown command)이면 DEL로 전환한다.

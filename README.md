@@ -16,6 +16,11 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 환경변수(선택): `LOG_LEVEL`(INFO), `PROGRESS_INTERVAL_MS`(300, 200~500), `MAX_RUNS_KEPT`(50),
 `MAX_TPS`(100000), `MAX_TOTAL_COUNT`(100000000), `MAX_MISMATCH_SAMPLES`(10000).
 
+**Time zone**: 모든 시각(run_id 날짜, value의 `created_at`, 작업 시작/종료 시각, 로그 `ts`)은 실행 환경(OS/컨테이너)의
+time zone을 따르며 `+09:00` 같은 offset을 함께 기록합니다. 컨테이너에서는 `TZ=Asia/Seoul`처럼 지정하세요.
+time zone은 OS의 tzdata로 해석되므로, slim 계열 이미지처럼 tzdata가 없으면 `TZ`를 줘도 UTC로 동작합니다
+(예: Debian 계열은 `apt-get install -y tzdata`). 화면의 시각은 브라우저 PC의 time zone으로 표시됩니다.
+
 ## 테스트
 
 ```bash
@@ -31,6 +36,11 @@ uv run pytest            # 단위 테스트 + 통합 테스트
 1. **연결**: 모드 선택 → 연결 정보 입력 → *연결 테스트*. 성공해야 입력 설정이 활성화되며,
    연결 설정을 바꾸면 다시 테스트해야 합니다.
 2. **입력 설정**: 목표 TPS, 총 건수, Key prefix 등 → *데이터 입력 시작*.
+   *데이터 조회* 버튼은 현재 연결로 Redis에 들어 있는 테스트 데이터를 팝업에서 보여줍니다(읽기 전용).
+   - **키 목록 (SCAN)**: `<prefix>:<run_id|*>:*`를 SCAN해 페이지 단위로 표시합니다. Cluster는 모든 primary를
+     차례로 순회합니다. sequence 번호로 검색할 수 있으며, run_id와 sequence를 함께 주면 SCAN 없이 키를 직접 조회합니다.
+   - **Sequence 범위**: run_id의 sequence 구간을 직접 GET해 존재/없음을 함께 보여줍니다. 페이지 번호로 이동할 수 있습니다.
+   - 각 키의 Value(sequence/run_id 일치 여부), TTL, created_at을 표시하고, 행을 누르면 Value 전체를 볼 수 있습니다.
 3. **실행 현황**: SSE로 실시간 표시(진행률, 성공/실패, 실제 TPS, 경과/예상 잔여 시간,
    마지막 시도/성공 sequence, 최근 오류). *입력 중단* 가능. 브라우저를 닫아도 서버 작업은
    계속되며, 다시 열면 실행 목록에서 선택해 이어서 볼 수 있습니다.
@@ -41,9 +51,9 @@ uv run pytest            # 단위 테스트 + 통합 테스트
 
 | 항목 | 내용 |
 | --- | --- |
-| Key | `<prefix>:<run_id>:<sequence>` 예: `redis-test:20261212T205901-a1b2c3:000000000001` |
+| Key | `<prefix>:<run_id>:<sequence>` 예: `redis-test:20261212-a1b2c3:000000000001` |
 | Value | `{"sequence":1,"run_id":"…","created_at":"…"}` (+ 선택 시 `payload` 더미 데이터) |
-| run_id | `YYYYMMDDTHHMMSS-<6 hex>` (UTC) |
+| run_id | `YYYYMMDD-<6 hex>` (실행 환경 time zone 기준 날짜 + 임의 6자리 hex, 예: `20261212-a1b2c3`). |
 
 run_id를 키에 넣어 같은 prefix를 쓰는 여러 실행을 구분합니다. prefix는 영문/숫자/`._-`만 허용하므로
 SCAN 패턴에 glob 문자가 섞이지 않습니다. Sequence는 1부터, 자릿수(기본 12)만큼 0으로 채웁니다.
@@ -126,16 +136,24 @@ Host/Port를 검증하고, Redis 명령은 PING/INFO/SET/GET/SCAN/UNLINK(DEL)/CL
 - **접근 제어 없음**: 임의의 Redis에 접속할 수 있는 도구입니다. 공개 인터넷에 노출하지 말고
   `127.0.0.1` 바인딩이나 사내망 + 인증 프록시 뒤에서 사용하세요.
 
+**데이터 조회**: 페이지마다 SCAN 호출 수(200회)와 시간(8초)에 상한을 둡니다. 상한에 닿으면 그때까지 찾은 키만
+보여주고 *다음*으로 이어서 찾습니다. 다음 페이지 위치는 (노드, SCAN cursor, batch 내 건너뛸 개수)를 담은
+토큰으로 주고받으며, 검색 조건이 바뀐 토큰은 거부합니다. SCAN 결과도 이 앱의 키 형식 정규식으로 다시 거릅니다.
+SCAN 특성상 조회 도중 키가 추가/삭제되면 페이지 사이에 중복이나 누락이 있을 수 있으므로, 정확한 누락 집계는
+4번 검증을 사용하세요.
+
 ## 구조
 
 ```text
 app/
   main.py                 FastAPI 앱, lifespan, 정적 파일
-  api/                    connections, runs(+SSE), verification, deletion 라우터
+  api/                    connections, runs(+SSE), verification, deletion, browse 라우터
   core/                   설정, JSON 구조화 로깅
   models/                 Pydantic 모델(연결: 모드별 분리, run, verification, deletion)
   redis_clients/          factory, standalone/sentinel/cluster 타깃, 오류 분류
-  services/               ingestion, verification, deletion, run_manager, keys, rangeset, pacing
+  services/               ingestion, verification, deletion, browse, run_manager, keys, rangeset, pacing
   static/                 index.html, app.js, style.css (프레임워크 없음)
+    fonts/                Pretendard(본문), IBM Plex Mono 400/500/600(코드·표, 한글은 Pretendard) woff2
+                          + 라이선스(*-LICENSE.txt, SIL OFL 1.1). 외부 CDN 없이 동작
 tests/unit, tests/integration
 ```

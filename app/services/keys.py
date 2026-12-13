@@ -1,7 +1,9 @@
 """테스트 데이터 키 네임스페이스.
 
 키 형식: ``<key_prefix>:<run_id>:<zero-padded sequence>``
-예: ``redis-test:20261212T205901-a1b2c3:000000000001``
+예: ``redis-test:20261212-a1b2c3:000000000001``
+
+run_id 형식: ``YYYYMMDD-<6 hex>`` (실행 환경 time zone 기준 날짜 + 임의 6자리 hex).
 
 - run_id를 키에 포함해 같은 prefix를 쓰는 다른 실행과 데이터를 구분한다.
 - prefix와 run_id에는 glob 특수문자(``* ? [ ] \\``)가 들어갈 수 없으므로
@@ -14,10 +16,12 @@ from __future__ import annotations
 
 import re
 import secrets
-from datetime import UTC, datetime
+from collections.abc import Container
+
+from app.core import clock
 
 PREFIX_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}"
-RUN_ID_PATTERN = r"\d{8}T\d{6}-[0-9a-f]{6}"
+RUN_ID_PATTERN = r"\d{8}-[0-9a-f]{6}"
 
 _PREFIX_RE = re.compile(rf"^{PREFIX_PATTERN}$")
 _RUN_ID_RE = re.compile(rf"^{RUN_ID_PATTERN}$")
@@ -34,9 +38,14 @@ def is_valid_run_id(run_id: str) -> bool:
     return bool(_RUN_ID_RE.match(run_id))
 
 
-def new_run_id() -> str:
-    now = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
-    return f"{now}-{secrets.token_hex(3)}"
+def new_run_id(existing: Container[str] = ()) -> str:
+    """``YYYYMMDD-<6 hex>``. 같은 날짜에는 hex로만 구분되므로 ``existing``과 겹치면 다시 만든다."""
+    day = clock.now().strftime("%Y%m%d")
+    for _ in range(100):
+        run_id = f"{day}-{secrets.token_hex(3)}"
+        if run_id not in existing:
+            return run_id
+    raise RuntimeError("could not generate a unique run_id")
 
 
 def make_key(prefix: str, run_id: str, seq: int, width: int) -> str:

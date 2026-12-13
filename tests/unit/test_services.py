@@ -22,7 +22,7 @@ CONN = StandaloneConfig(mode="standalone", host="127.0.0.1")
 def make_run(store: FakeStore, **settings: object) -> IngestionRun:
     base: dict[str, object] = {"tps": 5000, "total_count": 1000, "key_prefix": "t", "retry_backoff_ms": 10}
     base.update(settings)
-    return IngestionRun("20261212T000000-abcdef", CONN, RunSettings(**base), factory_for(store))  # type: ignore[arg-type]
+    return IngestionRun("20261212-abcdef", CONN, RunSettings(**base), factory_for(store))  # type: ignore[arg-type]
 
 
 async def test_ingestion_completes_in_order_with_correct_values() -> None:
@@ -168,10 +168,10 @@ async def test_deletion_only_touches_own_keys() -> None:
     run = make_run(store, total_count=300)
     await run.execute()
     other = make_run(store, total_count=10)
-    other.run_id = "20261212T000001-123456"
+    other.run_id = "20261212-123456"
     await other.execute()
     store.data["t:session:abc"] = "foreign"
-    store.data["t:20261212T000000-abcdef:notanumber"] = "foreign"
+    store.data["t:20261212-abcdef:notanumber"] = "foreign"
     store.data["other:x"] = "foreign"
 
     job = DeletionJob(
@@ -190,4 +190,4 @@ async def test_deletion_only_touches_own_keys() -> None:
     )
     await pjob.execute()
     assert pjob.deleted == 10
-    assert set(store.data) == {"t:session:abc", "t:20261212T000000-abcdef:notanumber", "other:x"}
+    assert set(store.data) == {"t:session:abc", "t:20261212-abcdef:notanumber", "other:x"}

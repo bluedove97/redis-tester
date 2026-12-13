@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Redis Failover 데이터 무결성 테스트</title>
-  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/style.css?20261212_v5">
 </head>
 <body>
 <header class="topbar">
@@ -104,6 +104,7 @@
       <p class="hint">키 예시: <code id="key-preview"></code></p>
       <div class="actions">
         <button type="button" class="btn primary" id="btn-start">데이터 입력 시작</button>
+        <button type="button" class="btn" id="btn-browse">데이터 조회</button>
       </div>
     </fieldset>
   </section>
@@ -260,6 +261,60 @@
   </form>
 </dialog>
 
-<script src="/static/app.js"></script>
+<dialog id="browse-dialog" class="wide">
+  <div class="dlg-head">
+    <h3>Redis 데이터 조회</h3>
+    <span id="b-conn" class="muted small"></span>
+    <button type="button" class="btn small" id="b-close" title="닫기 (Esc)">✕</button>
+  </div>
+  <p class="hint">읽기 전용 조회입니다(SCAN · GET · TTL). 이 도구의 키 형식 <code>&lt;prefix&gt;:&lt;run_id&gt;:&lt;sequence&gt;</code>과 일치하는 키만 표시합니다.</p>
+  <form id="browse-form" autocomplete="off">
+    <div class="mode-tabs">
+      <label><input type="radio" name="b_mode" value="scan" checked> 키 목록 (SCAN)</label>
+      <label><input type="radio" name="b_mode" value="sequence"> Sequence 범위 (누락 포함)</label>
+    </div>
+    <div class="grid">
+      <label>Key prefix <input name="b_prefix" value="redis-test" required></label>
+      <label><span>run_id <small class="b-only-scan">(비우면 prefix 전체)</small><small class="b-only-seq" hidden>(필수)</small></span>
+        <input name="b_run" list="b-run-list" placeholder="20261212-a1b2c3">
+        <datalist id="b-run-list"></datalist>
+      </label>
+      <label class="b-only-scan">Sequence 검색 (선택) <input name="b_seq" type="number" min="1" placeholder="예: 1234"></label>
+      <label class="b-only-seq" hidden>시작 sequence <input name="b_from" type="number" min="1" value="1"></label>
+      <label class="b-only-seq" hidden>Sequence 자릿수 <input name="b_width" type="number" min="6" max="20" value="12"></label>
+      <label>페이지 크기
+        <select name="b_size"><option>20</option><option selected>50</option><option>100</option><option>200</option><option>500</option></select>
+      </label>
+      <label class="check"><input type="checkbox" name="b_ttl" checked> TTL 함께 조회</label>
+    </div>
+    <div class="actions">
+      <button type="submit" class="btn primary" id="b-search">조회</button>
+      <span id="b-status" class="small"></span>
+    </div>
+  </form>
+
+  <div class="actions pager">
+    <button type="button" class="btn small" id="b-first">처음</button>
+    <button type="button" class="btn small" id="b-prev">이전</button>
+    <span id="b-page" class="small"></span>
+    <button type="button" class="btn small" id="b-next">다음</button>
+    <span class="b-only-seq small goto" hidden>
+      <label class="inline">페이지 이동 <input id="b-goto" type="number" min="1" style="width:90px"></label>
+      <button type="button" class="btn small" id="b-goto-btn">이동</button>
+    </span>
+  </div>
+  <div class="table-wrap">
+    <table class="table" id="b-table">
+      <thead><tr><th>sequence</th><th>key</th><th>상태</th><th>TTL</th><th>created_at</th><th>value</th></tr></thead>
+      <tbody id="b-rows"><tr><td colspan="6" class="muted">조회 조건을 입력하고 [조회]를 누르세요.</td></tr></tbody>
+    </table>
+  </div>
+  <div id="b-detail" hidden>
+    <div class="actions"><b class="small">선택한 키</b><code id="b-detail-key"></code></div>
+    <pre id="b-detail-value" class="details"></pre>
+  </div>
+</dialog>
+
+<script src="/static/app.js?20261212_v5"></script>
 </body>
 </html>

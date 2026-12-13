@@ -145,7 +145,7 @@ class RunManager:
 
     # ------------------------------------------------------------------ 실행
     def create_run(self, req: CreateRunRequest) -> RunContext:
-        run = IngestionRun(keys.new_run_id(), req.connection, req.settings, self._factory)
+        run = IngestionRun(keys.new_run_id(self._run_ids()), req.connection, req.settings, self._factory)
         ctx = RunContext(run=run)
         self._store.add(ctx)
         self._evict()
@@ -155,6 +155,9 @@ class RunManager:
             extra={"run_id": run.run_id, "connection": req.connection.summary(), "settings": req.settings.model_dump()},
         )
         return ctx
+
+    def _run_ids(self) -> set[str]:
+        return {c.run.run_id for c in self._store.list()}
 
     def get(self, run_id: str) -> RunContext:
         ctx = self._store.get(run_id)

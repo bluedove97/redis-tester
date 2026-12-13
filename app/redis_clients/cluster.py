@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
 from redis.asyncio.cluster import ClusterNode, RedisCluster
+from redis.cluster import PRIMARY
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
 
@@ -111,6 +112,17 @@ class ClusterTarget(RedisTarget):
                     yield list(keys)
                 if cursor == 0:
                     break
+
+
+    def scan_node_names(self) -> list[str]:
+        return sorted(n.name for n in self._client.get_primaries())
+
+    async def scan_once(self, node: str, cursor: int, pattern: str, count: int) -> tuple[int, list[str]]:
+        target = self._client.get_node(node_name=node)
+        if target is None or target.server_type != PRIMARY:
+            raise LookupError(f"primary node not found: {node}")
+        result = await self._client.scan(cursor=cursor, match=pattern, count=count, target_nodes=target)
+        return _parse_scan(result, target.name)
 
 
 def _parse_scan(result: Any, node_name: str) -> tuple[int, list[str]]:
