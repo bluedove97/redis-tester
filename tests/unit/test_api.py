@@ -83,3 +83,51 @@ def test_prefix_delete_requires_confirmation(client: TestClient) -> None:
 def test_unknown_run_404(client: TestClient) -> None:
     assert client.get("/api/runs/nope").status_code == 404
     assert client.get("/api/runs/nope/events").status_code == 404
+
+
+def test_flushdb_preview_and_confirm(client: TestClient, store: FakeStore) -> None:
+    store.data.update({"other-app:1": "x", "redis-test:r:000000000001": "y"})
+    p = client.post("/api/flushdb/preview", json={"connection": CONN})
+    assert p.status_code == 200
+    body = p.json()
+    assert body["total_keys"] == 2 and body["db"] == 0 and body["confirm_text"] == "FLUSHDB"
+    assert body["nodes"][0]["node"] == "127.0.0.1:6379"
+    assert "pw" not in p.text
+
+    # 확인 문구가 틀리면 아무것도 지우지 않는다
+    assert client.post("/api/flushdb", json={"connection": CONN, "confirm_text": "flush"}).status_code == 409
+    assert store.flush_calls == 0 and len(store.data) == 2
+
+    r = client.post("/api/flushdb", json={"connection": CONN, "confirm_text": "FLUSHDB"})
+    assert r.status_code == 200
+    res = r.json()
+    assert res["ok"] is True and res["total_before"] == 2
+    assert res["nodes"][0]["keys_before"] == 2 and res["nodes"][0]["keys_after"] == 0
+    assert not store.data
+
+
+def test_flushdb_rejected_while_running(client: TestClient, store: FakeStore) -> None:
+    rid = client.post(
+        "/api/runs", json={"connection": CONN, "settings": {"tps": 100, "total_count": 100000}}
+    ).json()["run_id"]
+    r = client.post("/api/flushdb", json={"connection": CONN, "confirm_text": "FLUSHDB"})
+    assert r.status_code == 409 and rid in r.json()["detail"]
+    assert store.flush_calls == 0
+    client.post(f"/api/runs/{rid}/stop")
+    wait_status(client, f"/api/runs/{rid}")
+
+
+def test_flushdb_reports_permission_error(client: TestClient, store: FakeStore) -> None:
+    from redis import exceptions as rex
+
+    store.data["k"] = "v"
+    store.flush_error = rex.NoPermissionError("NOPERM User default has no permissions to run the 'flushdb' command")
+    res = client.post("/api/flushdb", json={"connection": CONN, "confirm_text": "FLUSHDB"}).json()
+    assert res["ok"] is False and "권한" in res["nodes"][0]["error"]
+    assert store.data == {"k": "v"}
+
+
+def test_flushdb_connect_error(client: TestClient, store: FakeStore) -> None:
+    store.connect_error = ConnectionRefusedError("refused")
+    r = client.post("/api/flushdb/preview", json={"connection": CONN})
+    assert r.status_code == 502 and "거부" in r.json()["detail"]

@@ -29,6 +29,9 @@ class FakeStore:
         self.down_latency = 0.0
         self.ttl: dict[str, int] = {}
         self.scan_calls = 0
+        # FLUSHDB 시 발생시킬 오류(ACL 거부 등 흉내)
+        self.flush_error: Exception | None = None
+        self.flush_calls = 0
 
     def is_down(self) -> bool:
         now = time.monotonic()
@@ -86,6 +89,16 @@ class FakeTarget(RedisTarget):
 
     async def ttl_many(self, keys: Sequence[str]) -> list[Any]:
         return [self.store.ttl.get(k, -1) if k in self.store.data else -2 for k in keys]
+
+    async def dbsize(self, node: str) -> int:
+        return len(self.store.data)
+
+    async def flushdb(self, node: str) -> None:
+        self.store.flush_calls += 1
+        if self.store.flush_error:
+            raise self.store.flush_error
+        self.store.data.clear()
+        self.store.ttl.clear()
 
     async def scan_once(self, node: str, cursor: int, pattern: str, count: int) -> tuple[int, list[str]]:
         # 실제 SCAN처럼 COUNT개를 훑은 뒤 MATCH로 거른다(결과가 0건인 batch도 생긴다).

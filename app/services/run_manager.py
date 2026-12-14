@@ -19,11 +19,13 @@ from typing import Any
 
 from app.core.config import Settings
 from app.models.deletion import DeletePrefixRequest, DeleteRunRequest
+from app.models.flush import FLUSH_CONFIRM_TEXT, FlushRequest, FlushResult
 from app.models.run import CreateRunRequest, RunSnapshot
 from app.models.verification import VerifyRequest
 from app.redis_clients.factory import TargetFactory, create_target
 from app.services import keys
 from app.services.deletion_service import DeletionJob
+from app.services.flush_service import flush_db
 from app.services.ingestion_service import IngestionRun
 from app.services.verification_service import VerificationJob
 
@@ -107,6 +109,7 @@ class RunManager:
         self._factory = target_factory
         self._tasks: set[asyncio.Task[None]] = set()
         self._deletions: dict[str, DeletionJob] = {}
+        self._flushing = False
 
     # ------------------------------------------------------------------ 공통
     def _spawn(self, coro: Coroutine[Any, Any, None], name: str) -> asyncio.Task[None]:
@@ -263,3 +266,21 @@ class RunManager:
         job = self.get_deletion(job_id)
         job.request_stop()
         return job
+
+    # ------------------------------------------------------------------ DB 전체 삭제
+    async def flush_db(self, req: FlushRequest) -> FlushResult:
+        """FLUSHDB ASYNC. 확인 문구가 맞고, 진행 중인 입력/검증/삭제 작업이 없을 때만 실행한다."""
+        if req.confirm_text.strip() != FLUSH_CONFIRM_TEXT:
+            raise ConflictError(f"확인 문구가 일치하지 않습니다. '{FLUSH_CONFIRM_TEXT}'를 입력하세요.")
+        busy = [c.run.run_id for c in self._store.list() if c.busy]
+        if busy:
+            raise ConflictError(f"진행 중인 입력/검증/삭제 작업이 있습니다: {', '.join(busy)}. 먼저 중단하거나 끝난 뒤 실행하세요.")
+        if any(not j.status.is_terminal for j in self._deletions.values()):
+            raise ConflictError("진행 중인 삭제 작업이 있습니다. 끝난 뒤 실행하세요.")
+        if self._flushing:
+            raise ConflictError("이미 FLUSHDB가 실행 중입니다.")
+        self._flushing = True
+        try:
+            return await flush_db(req.connection, self._factory)
+        finally:
+            self._flushing = False

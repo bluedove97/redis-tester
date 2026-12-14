@@ -45,7 +45,8 @@ uv run pytest            # 단위 테스트 + 통합 테스트
    마지막 시도/성공 sequence, 최근 오류). *입력 중단* 가능. 브라우저를 닫아도 서버 작업은
    계속되며, 다시 열면 실행 목록에서 선택해 이어서 볼 수 있습니다.
 4. **검증**: 입력이 끝난 실행에 대해 실행. 대기 시간, 범위, batch, 초당 키 수 상한을 지정.
-5. **삭제**: 선택한 실행 데이터 삭제(run_id 재입력 확인) 또는 Prefix 전체 삭제(prefix 재입력 확인).
+5. **삭제**: 선택한 실행 데이터 삭제(run_id 재입력 확인) 또는 Prefix 스캔 삭제(prefix 재입력 확인).
+   SCAN 없이 DB를 통째로 비우는 **DB 전체 삭제(FLUSHDB)** 도 있습니다(`FLUSHDB` 입력 확인).
 
 ## 데이터 형식
 
@@ -105,9 +106,16 @@ shard가 검사됩니다. 누락은 다음처럼 나눠 집계합니다.
 정규식으로 한 번 더 걸러 형식이 다른 키는 지우지 않습니다. `UNLINK`를 쓰고, 지원하지 않으면 `DEL`로
 바꿉니다. batch와 초당 키 수 상한을 적용하며, 순회 중 오류가 있었으면 최대 3회까지 다시 순회합니다.
 
+**DB 전체 삭제(FLUSHDB)**: 위 삭제와 달리 키 형식을 가리지 않고 연결한 DB의 **모든 키**를 지웁니다
+(다른 애플리케이션의 키 포함). `FLUSHDB ASYNC`를 Standalone은 연결한 DB 번호에, Sentinel은 현재 Master에,
+Cluster는 모든 primary에 실행합니다. 실행 전 노드별 키 수(`DBSIZE`)를 보여주고 `FLUSHDB`를 직접 입력해야
+실행되며, 진행 중인 입력/검증/삭제 작업이 있으면 거부합니다. ACL(`-@dangerous`)이나 `rename-command`로
+막혀 있으면 노드별 오류로 표시되니 그때는 Prefix 삭제를 사용하세요. API: `POST /api/flushdb/preview`, `POST /api/flushdb`.
+
 **보안**: 비밀번호는 Pydantic `SecretStr`로 다루며 로그, API 응답, 브라우저 저장소에 남기지 않습니다.
 화면의 입력값은 페이지 메모리에만 있고, 실행 중인 작업용 연결 정보는 서버 메모리에만 보관합니다.
-Host/Port를 검증하고, Redis 명령은 PING/INFO/SET/GET/SCAN/UNLINK(DEL)/CLUSTER INFO로 제한합니다.
+Host/Port를 검증하고, Redis 명령은 PING/INFO/SET/GET/TTL/SCAN/UNLINK(DEL)/CLUSTER INFO/DBSIZE와, 확인 문구를 입력한 경우의
+FLUSHDB ASYNC로 제한합니다.
 
 ## 검증 결과 (로컬 Docker, Redis 7.0.15, 1000 TPS × 15,000건, timeout 1초)
 

@@ -1,7 +1,8 @@
 """Redis 접근 추상화.
 
 서비스 계층(입력/검증/삭제)은 이 인터페이스만 사용한다. 이 애플리케이션이 실행하는
-Redis 명령은 PING/INFO/SET/GET/TTL/SCAN/UNLINK(DEL)/CLUSTER INFO 등으로 제한되며,
+Redis 명령은 PING/INFO/SET/GET/TTL/SCAN/UNLINK(DEL)/CLUSTER INFO/DBSIZE와, 사용자가 명시적으로
+확인한 경우의 FLUSHDB ASYNC로 제한되며,
 사용자 입력을 명령 문자열로 조합하지 않는다(모든 인자는 개별 파라미터로 전달).
 """
 
@@ -145,6 +146,14 @@ class RedisTarget(abc.ABC):
         """지정 노드에 SCAN 1회를 실행해 (다음 cursor, keys)를 반환한다."""
         next_cursor, keys = await self.client.scan(cursor=cursor, match=pattern, count=count)
         return int(next_cursor), list(keys)
+
+    async def dbsize(self, node: str) -> int:
+        """지정 노드(scan_node_names의 항목)의 키 수."""
+        return int(await self.client.dbsize())
+
+    async def flushdb(self, node: str) -> None:
+        """지정 노드의 현재 DB를 비운다. ASYNC라 메모리 해제는 백그라운드에서 일어나 서버를 막지 않는다."""
+        await self.client.flushdb(asynchronous=True)
 
     async def delete_many(self, keys: Sequence[str]) -> list[Result]:
         """UNLINK 우선, 미지원(unknown command)이면 DEL로 전환한다.

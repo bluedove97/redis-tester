@@ -379,8 +379,12 @@ $("#btn-miss-next").addEventListener("click", () => loadMissing(state.missingOff
 
 // ---------------------------------------------------------------- 삭제
 const dialog = $("#confirm-dialog");
-function confirmDelete({ title, info, expect, prompt }) {
+const DEFAULT_CONFIRM_WARN = "테스트용 데이터 삭제입니다. 되돌릴 수 없습니다.";
+function confirmDelete({ title, info, expect, prompt, warn = DEFAULT_CONFIRM_WARN, danger = false }) {
   setText("#cd-title", title);
+  const warnEl = $("#cd-warn");
+  warnEl.textContent = warn;
+  warnEl.className = danger ? "error" : "warn";
   const dl = $("#cd-info");
   dl.replaceChildren();
   for (const [k, v] of info) {
@@ -457,7 +461,7 @@ $("#btn-delete-prefix").addEventListener("click", async () => {
     const p = await api("POST", "/api/deletions/prefix/preview", { key_prefix: prefix });
     const conn = JSON.parse(state.testedConn);
     const confirmText = await confirmDelete({
-      title: "Prefix 전체 테스트 데이터 삭제",
+      title: "Prefix 스캔 삭제",
       info: [
         ["연결", `${conn.mode} · ${conn.host ? conn.host + ":" + conn.port : (conn.sentinels || conn.nodes || []).map((n) => `${n.host}:${n.port}`).join(", ")}`],
         ["Key prefix", p.key_prefix],
@@ -497,6 +501,57 @@ function pollPrefixDeletion(jobId) {
   tick();
   state.prefixPoll = setInterval(tick, 500);
 }
+
+// ---------------------------------------------------------------- DB 전체 삭제(FLUSHDB)
+function connLabel(conn) {
+  return `${conn.mode} · ${conn.host ? conn.host + ":" + conn.port : (conn.sentinels || conn.nodes || []).map((n) => `${n.host}:${n.port}`).join(", ")}`;
+}
+$("#btn-flushdb").addEventListener("click", async (e) => {
+  if (!state.testedConn) { alert("먼저 1번에서 연결 테스트에 성공해야 합니다."); return; }
+  const conn = JSON.parse(state.testedConn);
+  const out = $("#flush-view");
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    const p = await api("POST", "/api/flushdb/preview", { connection: conn });
+    const info = [
+      ["연결", connLabel(conn)],
+      ["DB 번호", conn.mode === "cluster" ? "0 (Cluster)" : String(p.db)],
+    ];
+    if (conn.mode === "sentinel") info.push(["Master name", conn.master_name]);
+    for (const n of p.nodes) info.push([`키 수 · ${n.node}`, n.ok ? fmtNum(n.keys_before) : `확인 실패: ${n.error}`]);
+    info.push(["총 키 수", fmtNum(p.total_keys)]);
+    info.push(["실행 명령", "FLUSHDB ASYNC"]);
+    const confirmText = await confirmDelete({
+      title: "DB 전체 삭제 (FLUSHDB)",
+      info,
+      expect: p.confirm_text,
+      prompt: `확인을 위해 ${p.confirm_text} 를 입력하세요`,
+      warn: "이 DB의 모든 키가 삭제됩니다. 테스트 데이터뿐 아니라 다른 애플리케이션의 데이터도 전부 지워지며 되돌릴 수 없습니다. 운영 Redis가 아닌지 반드시 확인하세요.",
+      danger: true,
+    });
+    if (!confirmText) return;
+    out.textContent = "FLUSHDB 실행 중…";
+    const r = await api("POST", "/api/flushdb", { connection: conn, confirm_text: confirmText });
+    out.replaceChildren();
+    const head = document.createElement("p");
+    head.className = r.ok ? "" : "error";
+    head.textContent = `[${fmtTime(r.finished_at)}] ${r.message}`;
+    out.appendChild(head);
+    for (const n of r.nodes) {
+      const line = document.createElement("div");
+      line.textContent = n.ok
+        ? `${n.node}: ${fmtNum(n.keys_before)} → ${fmtNum(n.keys_after)}`
+        : `${n.node}: 실패 · ${n.error}`;
+      out.appendChild(line);
+    }
+  } catch (err) {
+    out.textContent = "";
+    alert(`FLUSHDB 실패:\n${err.message}`);
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 // ---------------------------------------------------------------- 데이터 조회 팝업
 const bDialog = $("#browse-dialog");

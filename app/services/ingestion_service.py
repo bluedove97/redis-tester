@@ -211,8 +211,10 @@ class IngestionRun:
             self.failed += n
             self.failed_seqs.add_range(first, first + n - 1)
             self.last_error = (
-                f"응답 대기 중인 파이프라인이 한도({self.settings.max_in_flight})에 도달해 전송하지 못했습니다. "
-                "timeout을 줄이거나 동시 전송 한도를 늘리세요."
+                f"처리 중인 파이프라인 수가 동시 처리 한도(max_in_flight={self.settings.max_in_flight}개)에 도달해 "
+                f"sequence {first}~{first + n - 1}을 전송하지 않고 실패로 처리했습니다. "
+                "이 애플리케이션 서버의 CPU 부족 또는 Redis 응답 지연이 원인일 수 있습니다. "
+                "목표 TPS를 낮추거나 서버 CPU를 늘리세요."
             )
             self.last_error_at = _now()
             return

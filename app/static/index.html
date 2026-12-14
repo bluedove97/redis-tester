@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Redis Failover 데이터 무결성 테스트</title>
-  <link rel="stylesheet" href="/static/style.css?20261212_v5">
+  <link rel="stylesheet" href="/static/style.css?20261213_v1">
 </head>
 <body>
 <header class="topbar">
@@ -93,7 +93,7 @@
         <summary>고급 옵션</summary>
         <div class="grid">
           <label>Value 추가 크기(byte) <input name="value_padding_bytes" type="number" min="0" max="65536" value="0"></label>
-          <label>TTL(초, 비우면 없음) <input name="ttl_seconds" type="number" min="1"></label>
+          <label>TTL(초, 비우면 없음) <input name="ttl_seconds" type="number" min="1" max="2592000" value="86400"></label>
           <label>파이프라인 최대 건수 <input name="batch_max" type="number" min="1" max="5000" value="200"></label>
           <label>재시도 횟수 (0=한 번만 전송) <input name="max_retries" type="number" min="0" max="10" value="0"></label>
           <label>최대 동시 응답 대기 파이프라인 <input name="max_in_flight" type="number" min="1" max="20000" value="1000"></label>
@@ -213,8 +213,9 @@
   <!-- 5. 삭제 -->
   <section class="card danger-zone" id="delete-card">
     <h2><span class="step">5</span> 테스트 데이터 삭제</h2>
-    <p class="warn"><b>주의:</b> 이 기능은 <b>이 도구가 생성한 테스트 데이터</b>만 삭제합니다. 키 형식
+    <p class="warn"><b>주의:</b> 실행 삭제와 Prefix 삭제는 <b>이 도구가 생성한 테스트 데이터</b>만 삭제합니다. 키 형식
       <code>&lt;prefix&gt;:&lt;run_id&gt;:&lt;sequence&gt;</code>와 정확히 일치하는 키만 SCAN으로 찾아 UNLINK(미지원 시 DEL)합니다.
+      맨 아래 <b>DB 전체 삭제(FLUSHDB)</b>만 예외로, 다른 키까지 모두 지웁니다.
       운영 Redis에 연결되어 있지 않은지 다시 확인하세요.</p>
     <h3>선택한 실행의 데이터 삭제</h3>
     <div class="actions">
@@ -235,15 +236,27 @@
     </div>
 
     <details class="prefix-delete">
-      <summary>Prefix 전체 삭제 (여러 실행의 데이터를 한 번에 삭제)</summary>
+      <summary>Prefix 스캔 삭제 (여러 실행의 데이터를 한 번에 삭제)</summary>
       <p class="hint">현재 연결 설정(1번)으로 접속해 <code>&lt;prefix&gt;:*:*</code>를 SCAN하고, 이 도구의 키 형식과 일치하는 키만 삭제합니다.</p>
       <div class="grid">
         <label>Key prefix <input id="prefix-del-input" value="redis-test"></label>
       </div>
       <div class="actions">
-        <button type="button" class="btn danger" id="btn-delete-prefix">Prefix 전체 삭제…</button>
+        <button type="button" class="btn danger" id="btn-delete-prefix">Prefix 스캔 삭제…</button>
       </div>
       <div id="prefix-delete-view" class="small"></div>
+    </details>
+
+    <details class="prefix-delete">
+      <summary>DB 전체 삭제 (FLUSHDB · SCAN 없이 모든 키 삭제)</summary>
+      <p class="error"><b>위험:</b> 현재 연결 설정(1번)이 가리키는 DB의 <b>모든 키</b>를 삭제합니다.
+        이 도구의 테스트 데이터뿐 아니라 같은 DB에 있는 <b>다른 애플리케이션의 데이터도 전부 삭제</b>되며 되돌릴 수 없습니다.
+        <code>FLUSHDB ASYNC</code>를 실행하며, Sentinel은 현재 Master, Cluster는 모든 primary 노드에 실행합니다.
+        진행 중인 입력/검증/삭제 작업이 있으면 실행되지 않습니다.</p>
+      <div class="actions">
+        <button type="button" class="btn danger" id="btn-flushdb">DB 전체 삭제 (FLUSHDB)…</button>
+      </div>
+      <div id="flush-view" class="small"></div>
     </details>
   </section>
 </main>
@@ -251,7 +264,7 @@
 <dialog id="confirm-dialog">
   <form method="dialog">
     <h3 id="cd-title">삭제 확인</h3>
-    <p class="warn">테스트용 데이터 삭제입니다. 되돌릴 수 없습니다.</p>
+    <p class="warn" id="cd-warn">테스트용 데이터 삭제입니다. 되돌릴 수 없습니다.</p>
     <dl id="cd-info" class="info"></dl>
     <label><span id="cd-prompt"></span><input id="cd-input" autocomplete="off"></label>
     <div class="actions">
@@ -315,6 +328,6 @@
   </div>
 </dialog>
 
-<script src="/static/app.js?20261212_v5"></script>
+<script src="/static/app.js?20261213_v1"></script>
 </body>
 </html>

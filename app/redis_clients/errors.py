@@ -76,6 +76,10 @@ def classify(exc: BaseException) -> ClassifiedError:
         return make("cluster_topology", "Cluster topology 탐색에 실패했습니다. 시작 노드 주소와 Cluster 상태를 확인하세요.")
     if any(isinstance(e, (rex.ConnectionError, ConnectionError, OSError)) for e in chain):
         return make("connection_lost", "Redis 연결이 끊겼거나 연결할 수 없습니다.")
+    if "noperm" in texts or "no permissions" in texts:
+        return make("permission_denied", "이 계정에 해당 명령을 실행할 권한이 없습니다(ACL). Redis 관리자에게 확인하세요.")
+    if "unknown command" in texts:
+        return make("command_disabled", "서버에서 이 명령을 지원하지 않거나 비활성화/이름 변경(rename-command)되어 있습니다.")
     if any(isinstance(e, rex.ResponseError) for e in chain):
         return make("response_error", "Redis가 오류 응답을 반환했습니다.")
     return make("unknown", "알 수 없는 오류가 발생했습니다.")

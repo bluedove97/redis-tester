@@ -15,7 +15,7 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.api import browse, connections, deletion, runs, verification
+from app.api import browse, connections, deletion, flush, runs, verification
 from app.core.config import get_settings
 from app.core.logging import setup_logging
 from app.redis_clients.factory import TargetFactory, create_target
@@ -44,6 +44,7 @@ def create_app(target_factory: TargetFactory = create_target) -> FastAPI:
     app.include_router(verification.router)
     app.include_router(deletion.router)
     app.include_router(browse.router)
+    app.include_router(flush.router)
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     @app.get("/", include_in_schema=False)

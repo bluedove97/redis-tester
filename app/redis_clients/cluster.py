@@ -118,11 +118,21 @@ class ClusterTarget(RedisTarget):
         return sorted(n.name for n in self._client.get_primaries())
 
     async def scan_once(self, node: str, cursor: int, pattern: str, count: int) -> tuple[int, list[str]]:
+        target = self._primary(node)
+        result = await self._client.scan(cursor=cursor, match=pattern, count=count, target_nodes=target)
+        return _parse_scan(result, target.name)
+
+    def _primary(self, node: str) -> Any:
         target = self._client.get_node(node_name=node)
         if target is None or target.server_type != PRIMARY:
             raise LookupError(f"primary node not found: {node}")
-        result = await self._client.scan(cursor=cursor, match=pattern, count=count, target_nodes=target)
-        return _parse_scan(result, target.name)
+        return target
+
+    async def dbsize(self, node: str) -> int:
+        return int(await self._client.dbsize(target_nodes=self._primary(node)))
+
+    async def flushdb(self, node: str) -> None:
+        await self._client.flushdb(asynchronous=True, target_nodes=self._primary(node))
 
 
 def _parse_scan(result: Any, node_name: str) -> tuple[int, list[str]]:
